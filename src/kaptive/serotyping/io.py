@@ -212,8 +212,10 @@ class KaptiveRow(ReportRow):
         extra = hits.is_extra
         unexp = ~exp & ~extra
 
+        state_suffixes = np.array([b"", b",partial", b",truncated", b",below_id_threshold"], dtype=np.bytes_)
+
         def _format_genes(mask: np.ndarray) -> bytes:
-            r"""Helper to rapidly construct the details string for a specific masked subset of genes.
+            r"""Construct semicolon-separated gene details in vectorized byte space.
 
             Args:
                 mask (np.ndarray): Boolean mask selecting the subset of gene hits to format.
@@ -221,28 +223,21 @@ class KaptiveRow(ReportRow):
             Returns:
                 bytes: Semicolon-separated details string for the selected genes.
             """
-            indices = np.where(mask)[0]
+            indices = np.flatnonzero(mask)
             if indices.size == 0:
                 return b""
 
-            details = []
-            for i in indices:
-                gene_name = result.gene_seqs.ids[i].encode("utf-8")
-                parts = [
-                    gene_name,
-                    b"%.2f%%" % result.protein_identities[i],
-                    b"%.2f%%" % result.gene_hits.coverages[i],
-                ]
-
-                if states[i] == GeneState.PARTIAL.value:
-                    parts.append(b"partial")
-                elif states[i] == GeneState.TRUNCATED.value:
-                    parts.append(b"truncated")
-                elif states[i] == GeneState.NOVEL.value:
-                    parts.append(b"below_id_threshold")
-
-                details.append(b",".join(parts))
-            return b";".join(details)
+            entries = np.strings.add(
+                np.strings.add(
+                    np.strings.add(
+                        result.gene_seqs.ids[indices],
+                        np.strings.mod(b",%.2f%%", result.protein_identities[indices]),
+                    ),
+                    np.strings.mod(b",%.2f%%", result.gene_hits.coverages[indices]),
+                ),
+                state_suffixes[states[indices]],
+            )
+            return b";".join(entries.tolist())
 
         # Expected Inside
         mask_exp_in = in_loc & exp
@@ -252,7 +247,7 @@ class KaptiveRow(ReportRow):
         mask_exp_out = out_loc & exp
         n_exp_out = len(np.unique(result.gene_hits.gene_indices[mask_exp_out]))
 
-        expected_total = n_exp_in + n_exp_out + len(result.missing_expected_genes)
+        expected_total = result.expected_gene_count
 
         in_comp = (n_exp_in / expected_total * 100.0) if expected_total > 0 else 0.0
         exp_in_str = b"%d / %d (%.2f%%)" % (n_exp_in, expected_total, in_comp) if expected_total else b"0 / 0 (0.00%)"
@@ -289,9 +284,7 @@ class KaptiveRow(ReportRow):
             Expected_genes_outside_locus_details=_format_genes(mask_exp_out),
             Other_genes_outside_locus=b"%d" % n_unexp_out,
             Other_genes_outside_locus_details=_format_genes(out_loc & unexp),
-            Truncated_genes_details=_format_genes(
-                (states == GeneState.TRUNCATED.value) | (states == GeneState.PARTIAL.value)
-            ),
+            Truncated_genes_details=_format_genes((in_loc | exp | extra) & (states == GeneState.TRUNCATED.value)),
             Extra_genes_details=_format_genes(extra),
         )
 

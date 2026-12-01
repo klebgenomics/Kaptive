@@ -556,7 +556,7 @@ class SerotypingResultPlotter(BasePlotter):
             piece_x.extend([p_s, p_e, None])
             piece_y.extend([0, 0, None])
 
-            ctg_name = result.locus_seqs.ids[i]
+            ctg_name = result.locus_seqs.ids[i].decode("utf-8")
             parts = ctg_name.split("_")
             orient = result.locus_pieces.strands[i]
 
@@ -577,9 +577,17 @@ class SerotypingResultPlotter(BasePlotter):
         LocusBackbonePlotter.render(fig, piece_x, piece_y, line_width=4, dark_mode=dark_mode)
 
         # Prepare hover texts
-        cluster_names = np.char.decode(genes.cluster_names)
-        gene_ids = np.char.decode(genes.gene_ids)
-        product_descs = np.char.decode(genes.product_descriptions)
+        cluster_names = (
+            np.strings.decode(genes.cluster_names, "utf-8")
+            if len(genes.cluster_names) > 0
+            else np.empty(0, dtype=np.str_)
+        )
+        gene_ids = np.strings.decode(genes.gene_ids, "utf-8") if len(genes.gene_ids) > 0 else np.empty(0, dtype=np.str_)
+        product_descs = (
+            np.strings.decode(genes.product_descriptions, "utf-8")
+            if len(genes.product_descriptions) > 0
+            else np.empty(0, dtype=np.str_)
+        )
         strands_text = ["+" if st > 0 else "-" for st in genes.strands]
 
         hover_texts = [

@@ -13,7 +13,7 @@ Key Classes:
 
 from __future__ import annotations
 
-from collections.abc import Generator, Iterable
+from collections.abc import Buffer, Generator, Iterable, Sequence
 from dataclasses import dataclass
 from typing import Any, Self, overload
 
@@ -28,18 +28,33 @@ from kaptive.core.interval import Interval, IntervalLike, Intervals, Strand
 # Classes --------------------------------------------------------------------------------------------------------------
 @dataclass(frozen=True, slots=True)
 class SeqRecord:
-    r"""A simple, immutable container for a single biological sequence.
+    r"""A lightweight, immutable zero-copy view of a single biological sequence.
 
-    This class pairs a string identifier with sequence data stored as immutable bytes.
-    It provides basic functionality for length checking, FASTA formatting, and sub-sequence extraction.
+    Pairs a byte-string identifier with a 1D `np.uint8` sequence array view.
+    Provides length checking, FASTA formatting, and sub-sequence extraction.
 
     Attributes:
-        id (str): Unique identifier or name of the sequence.
-        seq (bytes): Raw sequence data (e.g. DNA, RNA, or protein).
+        id (bytes): Unique identifier or header name of the sequence as UTF-8/ASCII bytes.
+        seq (npt.NDArray[np.uint8]): Raw sequence byte array (e.g. DNA, RNA, or protein).
     """
 
-    id: str
-    seq: bytes
+    id: bytes
+    seq: npt.NDArray[np.uint8]
+
+    @classmethod
+    def from_buffer(cls, id: bytes, seq: Buffer) -> Self:
+        r"""Construct a `SeqRecord` with a read-only `uint8` view over any contiguous byte buffer.
+
+        Args:
+            id (bytes): Sequence identifier bytes.
+            seq (Buffer): Contiguous 1D byte buffer (`bytes`, `bytearray`, `memoryview`, or `np.uint8` array).
+
+        Returns:
+            SeqRecord: Immutable sequence record backed by `seq`.
+        """
+        arr = np.frombuffer(seq, dtype=np.uint8)
+        arr.flags.writeable = False
+        return cls(id=id, seq=arr)
 
     def __len__(self) -> int:
         r"""Return the length of the sequence in bytes.
@@ -56,19 +71,23 @@ class SeqRecord:
             bytes: A byte string containing the FASTA header (`>id\n`) followed by
                 the sequence and a trailing newline.
         """
-        return b">%b\n%b\n" % (self.id.encode(), self.seq)
+        return b">%b\n%b\n" % (self.id, self.seq.tobytes())
 
     @overload
-    def extract(self, start: IntervalLike, end: None = None, strand: Strand = Strand.UNSTRANDED) -> bytes: ...
+    def extract(
+        self, start: IntervalLike, end: None = None, strand: Strand = Strand.UNSTRANDED
+    ) -> npt.NDArray[np.uint8]: ...
 
     @overload
-    def extract(self, start: int, end: int, strand: Strand = Strand.UNSTRANDED) -> bytes: ...
+    def extract(self, start: int, end: int, strand: Strand = Strand.UNSTRANDED) -> npt.NDArray[np.uint8]: ...
 
-    def extract(self, start: int | IntervalLike, end: int | None = None, strand: Strand = Strand.UNSTRANDED) -> bytes:
-        r"""Extract a sub-sequence based on coordinates and orientation.
+    def extract(
+        self, start: int | IntervalLike, end: int | None = None, strand: Strand = Strand.UNSTRANDED
+    ) -> npt.NDArray[np.uint8]:
+        r"""Extract a sub-sequence view or reverse-complemented `uint8` array.
 
         If `strand` is negative (e.g. [`Strand`][kaptive.core.interval.Strand]),
-        the extracted sub-sequence is automatically reverse-complemented.
+        the extracted sub-sequence is reverse-complemented via `_COMP_MAP`.
 
         Args:
             start (int | IntervalLike): 0-based start coordinate, or an
@@ -79,7 +98,7 @@ class SeqRecord:
                 [`Strand`][kaptive.core.interval.Strand].
 
         Returns:
-            bytes: Extracted (and potentially reverse-complemented) sub-sequence bytes.
+            npt.NDArray[np.uint8]: Extracted read-only `uint8` sequence array.
         """
         if end is None:
             interval = Interval.from_item(start, strand=strand)
@@ -91,8 +110,10 @@ class SeqRecord:
 
         new_seq = self.seq[start_val:end_val]
         if strand_val < 0:
-            return bytes(new_seq.translate(BacterialTranslationTable._COMP)[::-1])
-        return bytes(new_seq)
+            rc_seq = BacterialTranslationTable._COMP_MAP[new_seq[::-1]]
+            rc_seq.flags.writeable = False
+            return rc_seq
+        return new_seq
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,20 +121,32 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
     r"""A high-performance SoA container for biological sequences.
 
     Stores multiple sequences in a flat, contiguous memory layout using a 1D NumPy array
-    of unsigned 8-bit integers (`np.uint8`). Individual sequences are accessed via parallel arrays
-    of offsets and lengths.
+    of unsigned 8-bit integers (`np.uint8`) alongside a 1D `np.bytes_` identifier array.
+    Individual sequences are accessed zero-copy via parallel arrays of offsets and lengths.
 
     Attributes:
-        ids (tuple[str, ...]): String identifiers for each sequence.
+        ids (npt.NDArray[np.bytes_]): 1D byte-string array of identifiers for each sequence.
         seqs (npt.NDArray[np.uint8]): Single flat 1D array containing all sequence byte data concatenated.
         offsets (npt.NDArray[np.int32]): 1D array of start indices in `seqs`.
         lengths (npt.NDArray[np.int32]): 1D array of sequence lengths.
     """
 
-    ids: tuple[str, ...]
+    ids: npt.NDArray[np.bytes_]
     seqs: npt.NDArray[np.uint8]  # concatenated sequences
     offsets: npt.NDArray[np.int32]  # start index per sequence
     lengths: npt.NDArray[np.int32]  # length per sequence
+
+    def __post_init__(self) -> None:
+        r"""Freeze backing NumPy arrays to enforce strict SoA immutability."""
+        if self.ids.dtype.itemsize == 0:
+            normalized_ids = self.ids.astype("S1")
+            normalized_ids.flags.writeable = False
+            object.__setattr__(self, "ids", normalized_ids)
+        else:
+            self.ids.flags.writeable = False
+        self.seqs.flags.writeable = False
+        self.offsets.flags.writeable = False
+        self.lengths.flags.writeable = False
 
     def __len__(self) -> int:
         r"""Return the total number of sequences in the batch.
@@ -124,13 +157,13 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
         return len(self.ids)
 
     def to_dict(self) -> dict[str, Any]:
-        r"""Convert sequence batch to a dictionary representation suitable for serialization.
+        r"""Convert sequence batch to a dictionary representation suitable for JSON serialization.
 
         Returns:
-            dict[str, Any]: Dictionary containing 'ids', ASCII string 'seqs', 'offsets', and 'lengths'.
+            dict[str, Any]: Dictionary containing decoded string 'ids', ASCII 'seqs', 'offsets', and 'lengths'.
         """
         return {
-            "ids": self.ids,
+            "ids": np.strings.decode(self.ids, "utf-8").tolist() if len(self.ids) > 0 else [],
             "seqs": self.seqs.tobytes().decode("ascii"),
             "offsets": self.offsets,
             "lengths": self.lengths,
@@ -146,8 +179,13 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
         Returns:
             Sequences: Deserialized sequence collection.
         """
+        raw_ids = data["ids"]
+        if len(raw_ids) == 0:
+            ids = np.empty(0, dtype="S1")
+        else:
+            ids = np.strings.encode(np.asarray(raw_ids, dtype=np.str_), "utf-8")
         return cls(
-            ids=tuple(data["ids"]),
+            ids=ids,
             seqs=np.frombuffer(data["seqs"].encode("ascii"), dtype=np.uint8),
             offsets=np.array(data["offsets"], dtype=np.int32),
             lengths=np.array(data["lengths"], dtype=np.int32),
@@ -158,12 +196,12 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
 
         Args:
             use_indices (bool): If True, uses 0-based integer index as FASTA header (`>0`, `>1`, ...)
-                instead of string `ids`. Defaults to False.
+                instead of `ids`. Defaults to False.
 
         Returns:
             bytes: Complete FASTA-formatted byte string containing all sequences.
         """
-        if not self.ids and not use_indices:
+        if len(self.ids) == 0 and not use_indices:
             return b""
 
         seq_bytes = self.seqs.tobytes()
@@ -174,13 +212,12 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
                     for i, (o, length_val) in enumerate(zip(self.offsets.tolist(), self.lengths.tolist()))
                 ]
             )
-        else:
-            return b"".join(
-                [
-                    b">%b\n%b\n" % (i.encode(), seq_bytes[o : o + length_val])
-                    for i, o, length_val in zip(self.ids, self.offsets.tolist(), self.lengths.tolist())
-                ]
-            )
+        return b"".join(
+            [
+                b">%b\n%b\n" % (cid, seq_bytes[o : o + length_val])
+                for cid, o, length_val in zip(self.ids.tolist(), self.offsets.tolist(), self.lengths.tolist())
+            ]
+        )
 
     @classmethod
     def empty(cls) -> Self:
@@ -190,7 +227,7 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
             Sequences: An empty sequences container.
         """
         return cls(
-            (),
+            np.empty(0, dtype="S1"),
             np.empty(0, dtype=np.uint8),
             np.empty(0, dtype=np.int32),
             np.empty(0, dtype=np.int32),
@@ -210,7 +247,7 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
         if not batches_list:
             return cls.empty()
 
-        all_ids = sum((b.ids for b in batches_list), ())
+        all_ids = np.concatenate([b.ids for b in batches_list])
         all_seqs = np.concatenate([b.seqs for b in batches_list])
         all_lengths = np.concatenate([b.lengths for b in batches_list])
 
@@ -276,7 +313,7 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
                 raise IndexError("Batch index out of range")
             offset_val = self.offsets[item_idx]
             length_val = self.lengths[item_idx]
-            return SeqRecord(self.ids[item_idx], self.seqs[offset_val : offset_val + length_val].tobytes())
+            return SeqRecord(self.ids[item_idx], self.seqs[offset_val : offset_val + length_val])
 
         if isinstance(item, slice):
             indices = np.arange(len(self))[item]
@@ -288,53 +325,61 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
         starts = np.zeros(len(indices), dtype=np.int32)
         ends = self.lengths[indices].astype(np.int32)
         strands = np.ones(len(indices), dtype=np.int8)
-        return self.extract(
-            indices.astype(np.int32), starts, ends, strands, new_ids=tuple(self.ids[i] for i in indices)
-        )
+        return self.extract(indices.astype(np.int32), starts, ends, strands, new_ids=self.ids[indices])
 
     def __iter__(self) -> Generator[SeqRecord, None, None]:
-        r"""Iterate over the batch, yielding a SeqRecord for each sequence.
+        r"""Iterate over the batch, yielding a zero-copy SeqRecord view for each sequence.
 
         Yields:
-            SeqRecord: Scalar record for each sequence in the batch.
+            SeqRecord: Zero-copy scalar record view for each sequence in the batch.
         """
         for i in range(len(self)):
             offset_val = self.offsets[i]
             length_val = self.lengths[i]
-            yield SeqRecord(self.ids[i], self.seqs[offset_val : offset_val + length_val].tobytes())
+            yield SeqRecord(self.ids[i], self.seqs[offset_val : offset_val + length_val])
 
     @classmethod
-    def from_bytes(cls, seqs: list[bytes], ids: tuple[str, ...] | None = None) -> Sequences:
-        r"""Construct Sequences from a list of byte strings.
+    def from_bytes(
+        cls,
+        seqs: Sequence[Buffer],
+        ids: npt.NDArray[np.bytes_] | Sequence[bytes] | None = None,
+    ) -> Sequences:
+        r"""Construct Sequences from a sequence of byte buffers.
 
         Args:
-            seqs (list[bytes]): List of raw sequence byte strings.
-            ids (tuple[str, ...] | None): Sequence identifiers. Defaults to string integer indices ("0", "1", ...).
+            seqs (Sequence[Buffer]): Sequence of raw byte buffers.
+            ids (npt.NDArray[np.bytes_] | Sequence[bytes] | None): Sequence identifiers as bytes.
+                Defaults to ASCII integer indices (`b"0"`, `b"1"`, ...).
 
         Returns:
             Sequences: Newly constructed sequences container.
         """
-        ids = ids or tuple(str(i) for i in range(len(seqs)))
-        return cls.from_records([SeqRecord(i, s) for i, s in zip(ids, seqs)])
-
-    @classmethod
-    def from_records(cls, records: list[SeqRecord]) -> Sequences:
-        r"""Construct Sequences from a list of SeqRecord objects.
-
-        Args:
-            records (list[SeqRecord]): List of sequence records.
-
-        Returns:
-            Sequences: Newly constructed sequences container.
-        """
-        ids = tuple(r.id for r in records)
-        seqs = [np.frombuffer(r.seq, dtype=np.uint8) for r in records]
         if not seqs:
             return cls.empty()
-        out_seqs = np.concatenate(seqs, dtype=np.uint8)
-        lengths = np.array([len(s) for s in seqs], dtype=np.int32)
-        offsets = np.zeros(len(seqs), dtype=np.int32)
-        if len(seqs) > 1:
+        if ids is None:
+            ids_arr = np.strings.mod(b"%d", np.arange(len(seqs), dtype=np.int32))
+        else:
+            ids_arr = np.asarray(ids, dtype=np.bytes_)
+        return cls.from_records(SeqRecord.from_buffer(bytes(i), s) for i, s in zip(ids_arr, seqs))
+
+    @classmethod
+    def from_records(cls, records: Iterable[SeqRecord]) -> Sequences:
+        r"""Construct Sequences from an iterable of SeqRecord objects.
+
+        Args:
+            records (Iterable[SeqRecord]): Iterable of sequence records.
+
+        Returns:
+            Sequences: Newly constructed sequences container.
+        """
+        records_list = list(records)
+        if not records_list:
+            return cls.empty()
+        ids = np.array([r.id for r in records_list], dtype=np.bytes_)
+        out_seqs = np.concatenate([r.seq for r in records_list])
+        lengths = np.array([len(r.seq) for r in records_list], dtype=np.int32)
+        offsets = np.zeros(len(records_list), dtype=np.int32)
+        if len(records_list) > 1:
             np.cumsum(lengths[:-1], out=offsets[1:])
         return cls(ids, out_seqs, offsets, lengths)
 
@@ -344,7 +389,7 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
         starts: npt.NDArray[np.int32],
         ends: npt.NDArray[np.int32],
         strands: npt.NDArray[np.int8],
-        new_ids: tuple[str, ...] | None = None,
+        new_ids: npt.NDArray[np.bytes_] | Sequence[bytes] | None = None,
     ) -> Sequences:
         r"""Vectorized sub-sequence extraction from the batch.
 
@@ -355,31 +400,41 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
             starts (npt.NDArray[np.int32]): 0-based start coordinates relative to parent sequence.
             ends (npt.NDArray[np.int32]): 0-based end coordinates relative to parent sequence.
             strands (npt.NDArray[np.int8]): Strand orientations (1 for forward, -1 for reverse-complement).
-            new_ids (tuple[str, ...] | None): Identifiers for extracted sequences. If None, auto-generates names.
+            new_ids (npt.NDArray[np.bytes_] | Sequence[bytes] | None): Byte identifiers for extracted sequences.
+                If None, auto-generates `{id}_{start}_{end}_{strand}` in vectorized byte space.
 
         Returns:
             Sequences: New collection of extracted sub-sequences.
         """
         if len(indices) == 0:
             return self.empty()
-        new_ids = new_ids or tuple(f"{self.ids[i]}_{x}_{y}_{z}" for i, x, y, z in zip(indices, starts, ends, strands))
+        if new_ids is None:
+            ids_arr = np.strings.add(
+                np.strings.add(
+                    np.strings.add(self.ids[indices], np.strings.mod(b"_%d", starts)),
+                    np.strings.mod(b"_%d", ends),
+                ),
+                np.strings.mod(b"_%d", strands),
+            )
+        else:
+            ids_arr = np.asarray(new_ids, dtype=np.bytes_)
         out_seqs, offsets, lengths = _extract_ragged_kernel(
             self.seqs, self.offsets, indices, starts, ends, strands, BacterialTranslationTable._COMP_MAP
         )
-        return Sequences(new_ids, out_seqs, offsets, lengths)
+        return Sequences(ids_arr, out_seqs, offsets, lengths)
 
     def extract_intervals(
         self,
-        indices: npt.NDArray[np.integer],
+        indices: npt.NDArray[np.integer[Any]],
         intervals: Intervals,
-        new_ids: tuple[str, ...] | None = None,
+        new_ids: npt.NDArray[np.bytes_] | Sequence[bytes] | None = None,
     ) -> Sequences:
         r"""Wrapper around extract taking an Intervals collection.
 
         Args:
             indices (npt.NDArray[np.integer]): Target sequence indices for each interval.
             intervals (Intervals): Interval collection containing coordinates and strands.
-            new_ids (tuple[str, ...] | None): New sequence identifiers. Defaults to None.
+            new_ids (npt.NDArray[np.bytes_] | Sequence[bytes] | None): New byte sequence identifiers. Defaults to None.
 
         Returns:
             Sequences: New collection of extracted sub-sequences.

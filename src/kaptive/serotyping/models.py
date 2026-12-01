@@ -56,7 +56,7 @@ class SerotypingProblem(IntFlag):
         UNEXPECTED_GENES (int): Unexpected genes from non-target loci present inside locus boundary (Symbol: `+`).
         MISSING_GENES (int): Expected genes from target locus missing inside locus boundary (Symbol: `-`).
         NOVEL_GENES (int): Genes inside locus boundary falling below identity threshold (Symbol: `*`).
-        TRUNCATED_GENES (int): Genes inside locus boundary that are truncated or partial (Symbol: `!`).
+        TRUNCATED_GENES (int): Expected, extra, or in-locus genes that are truncated (Symbol: `!`).
         SYMBOLS (ClassVar[tuple[bytes, ...]]): Precomputed lookup table mapping integer bitflag combinations
             to symbol byte strings.
     """
@@ -139,7 +139,7 @@ class GeneHits(BatchedContainer):
     coverages: npt.NDArray[np.float32]
 
     def __post_init__(self) -> None:
-        r"""Normalize string metadata fields into fixed-width UTF-8 byte arrays."""
+        r"""Normalize string metadata fields into read-only byte arrays."""
         for field_name, dtype in (
             ("gene_ids", "S32"),
             ("cluster_names", "S10"),
@@ -148,14 +148,19 @@ class GeneHits(BatchedContainer):
             val = getattr(self, field_name)
             if not isinstance(val, np.ndarray) or val.dtype.kind not in ("S", "a"):
                 if isinstance(val, np.ndarray) and val.dtype.kind == "U":
-                    encoded = [x.encode("utf-8") for x in val.flat]
-                    arr = np.array(encoded, dtype=dtype).reshape(val.shape)
+                    arr = np.strings.encode(val, "utf-8")
                 elif isinstance(val, (list, tuple)):
                     encoded = [x.encode("utf-8") if isinstance(x, str) else x for x in val]
-                    arr = np.array(encoded, dtype=dtype)
+                    arr = np.array(encoded, dtype=dtype) if encoded else np.empty(0, dtype=dtype)
                 else:
                     arr = np.asarray(val, dtype=dtype)
+                arr.flags.writeable = False
                 object.__setattr__(self, field_name, arr)
+            else:
+                if val.dtype.itemsize == 0:
+                    val = val.astype("S1")
+                    object.__setattr__(self, field_name, val)
+                val.flags.writeable = False
 
     @classmethod
     def empty(cls) -> Self:
@@ -363,9 +368,13 @@ class GeneHits(BatchedContainer):
                 "coverages",
             )
         }
-        d["gene_ids"] = np.char.decode(self.gene_ids, "utf-8").tolist()
-        d["cluster_names"] = np.char.decode(self.cluster_names, "utf-8").tolist()
-        d["product_descriptions"] = np.char.decode(self.product_descriptions, "utf-8").tolist()
+        d["gene_ids"] = np.strings.decode(self.gene_ids, "utf-8").tolist() if len(self.gene_ids) > 0 else []
+        d["cluster_names"] = (
+            np.strings.decode(self.cluster_names, "utf-8").tolist() if len(self.cluster_names) > 0 else []
+        )
+        d["product_descriptions"] = (
+            np.strings.decode(self.product_descriptions, "utf-8").tolist() if len(self.product_descriptions) > 0 else []
+        )
         return d
 
 
@@ -513,6 +522,7 @@ class SerotypingResult:
         phenotype (str): Inferred serotype phenotype description.
         typeable (bool): Flag indicating if confidence criteria for serotype call were met.
         missing_expected_genes (tuple[str, ...]): Identifiers of missing expected locus genes.
+        expected_gene_count (int): Invariant total count of expected genes in the best-matching reference locus.
     """
 
     kaptive_version: str
@@ -538,26 +548,32 @@ class SerotypingResult:
     phenotype: str
     typeable: bool
     missing_expected_genes: tuple[str, ...]
+    expected_gene_count: int = -1
     problems: SerotypingProblem = field(init=False)
 
     def __post_init__(self) -> None:
-        r"""Compute and assign quality bitflags (`problems`) from locus pieces and gene states."""
+        r"""Compute `expected_gene_count` fallback if omitted and assign quality bitflags (`problems`)."""
+        if self.expected_gene_count < 0:
+            found_exp = np.unique(self.gene_hits.gene_indices[self.gene_hits.is_expected])
+            inferred_total = len(found_exp) + len(self.missing_expected_genes)
+            object.__setattr__(self, "expected_gene_count", inferred_total)
+
         p = SerotypingProblem.NONE
         if len(self.locus_pieces) > 1:
             p |= SerotypingProblem.FRAGMENTED
         # Unexpected genes from other loci (not expected and not an allowed extra gene)
         if np.any(self.gene_hits.is_inside & ~self.gene_hits.is_expected & ~self.gene_hits.is_extra):
             p |= SerotypingProblem.UNEXPECTED_GENES
-        # Missing genes: Overall completeness is not 100%, or expected genes are found but outside the locus boundary
-        if self.best_locus_completeness < 1.0 or np.any(~self.gene_hits.is_inside & self.gene_hits.is_expected):
+        # Missing genes: locus completeness inside the reconstructed boundary is below 100%
+        if self.best_locus_completeness < 1.0:
             p |= SerotypingProblem.MISSING_GENES
         # Novel genes: inside boundary but below identity threshold
         if np.any(self.gene_hits.is_inside & (self.gene_states == GeneState.NOVEL.value)):
             p |= SerotypingProblem.NOVEL_GENES
-        # Truncated genes: inside boundary but partial or truncated
+        # Truncated genes: expected, extra, or inside boundary and truncated (excluding contig-edge partials)
         if np.any(
-            self.gene_hits.is_inside
-            & ((self.gene_states == GeneState.TRUNCATED.value) | (self.gene_states == GeneState.PARTIAL.value))
+            (self.gene_hits.is_inside | self.gene_hits.is_expected | self.gene_hits.is_extra)
+            & (self.gene_states == GeneState.TRUNCATED.value)
         ):
             p |= SerotypingProblem.TRUNCATED_GENES
 
@@ -593,6 +609,7 @@ class SerotypingResult:
             phenotype=data["phenotype"],
             typeable=data["typeable"],
             missing_expected_genes=tuple(data.get("missing_expected_genes", [])),
+            expected_gene_count=int(data.get("expected_gene_count", -1)),
             locus_seqs=Sequences.from_dict(data["locus_seqs"]),
             gene_seqs=Sequences.from_dict(data["gene_seqs"]),
             translations=Sequences.from_dict(data["translations"]),
@@ -611,8 +628,9 @@ class SerotypingResult:
         from kaptive.compare import LocusData
 
         mask = self.gene_hits.is_inside & ~self.gene_hits.is_extra
+        masked_descs = self.gene_hits.product_descriptions[mask]
         descriptions = np.asarray(
-            np.char.decode(self.gene_hits.product_descriptions[mask], "utf-8"),
+            np.strings.decode(masked_descs, "utf-8") if len(masked_descs) > 0 else np.empty(0, dtype=np.str_),
             dtype=object,
         )
 
@@ -649,6 +667,7 @@ class SerotypingResult:
             "phenotype": self.phenotype,
             "typeable": self.typeable,
             "missing_expected_genes": self.missing_expected_genes,
+            "expected_gene_count": self.expected_gene_count,
             "problems": self.problems,
             "locus_pieces": self.locus_pieces.to_dict(),
             "gene_hits": self.gene_hits.to_dict(),

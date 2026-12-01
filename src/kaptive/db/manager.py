@@ -19,6 +19,7 @@ import os
 import pickle
 import tomllib
 import urllib.error
+import warnings
 from collections.abc import Generator
 from dataclasses import asdict
 from pathlib import Path
@@ -26,7 +27,7 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 from kaptive.db.core import Database
-from kaptive.db.models import DatabaseError, DatabaseMetadata
+from kaptive.db.models import DatabaseError, DatabaseMetadata, StaleDatabaseError
 
 
 class DatabaseManager:
@@ -186,13 +187,28 @@ class DatabaseManager:
         return list(cls._KNOWN.keys())
 
     @classmethod
+    def _read_local_meta(cls, db_path: Path) -> tuple[DatabaseMetadata | None, int | None]:
+        r"""Read cached metadata and compiled schema version for `db_path` if available."""
+        json_path = db_path.with_suffix(".json")
+        if json_path.is_file():
+            raw = json.loads(json_path.read_text())
+            schema_ver = raw.get("schema_version")
+            return DatabaseMetadata.from_dict(raw), (int(schema_ver) if schema_ver is not None else None)
+        try:
+            local_db = pickle.loads(db_path.read_bytes())
+        except Exception:
+            return None, None
+        return getattr(local_db, "metadata", None), getattr(local_db, "schema_version", None)
+
+    @classmethod
     def update(cls, kwd: str | list[str] = "all") -> Generator[Database, None, None]:
         r"""Update installed databases by checking against their remote GitHub repositories.
 
         Extracts local metadata to determine the source repository and version, then checks the remote GitHub
-        repository for a newer version. If a newer version is available, the source files (`.gbk` and `.toml`)
-        are fetched, compiled into a new [`Database`][kaptive.db.core.Database] object, and saved to disk. When
-        updating multiple databases or `"all"`, remote fetches are executed concurrently using a thread pool executor.
+        repository for a newer version or outdated local binary schema. If an update or schema rebuild is needed,
+        the source files (`.gbk` and `.toml`) are fetched, compiled into a new [`Database`][kaptive.db.core.Database]
+        object, and saved to disk. When updating multiple databases or `"all"`, remote fetches are executed
+        concurrently using a thread pool executor.
 
         Args:
             kwd (str | list[str]): The keyword(s) of the database to update (e.g., `'kpsc_k'`,
@@ -200,7 +216,7 @@ class DatabaseManager:
 
         Yields:
             Database: The newly compiled [`Database`][kaptive.db.core.Database] object for each database that
-                required an update. Databases that are already up-to-date yield nothing.
+                required an update or schema rebuild. Databases that are already up-to-date yield nothing.
 
         Raises:
             DatabaseError: If a requested database is not installed locally, or if network/parsing failures occur
@@ -223,13 +239,24 @@ class DatabaseManager:
 
             def _fetch_update_one(k: str) -> tuple[str, bytes, bytes] | None:
                 db_path = cls._get_existing_db_path(k)
-                json_path = db_path.with_suffix(".json")
-                if json_path.is_file():
-                    meta = DatabaseMetadata.from_dict(json.loads(json_path.read_text()))
-                else:
-                    meta = pickle.loads(db_path.read_bytes()).metadata
+                meta, schema_ver = cls._read_local_meta(db_path)
+                if meta is None:
+                    if (known_info := cls._KNOWN.get(k)) is not None:
+                        return cls._fetch_files(*known_info, ignore_local=True)
+                    raise StaleDatabaseError(
+                        f"Cached database '{k}' is unreadable and has no metadata sidecar. "
+                        f"Run 'kaptive db uninstall {k}' and re-add it."
+                    )
                 db_name = Path(meta.genbank).with_suffix("").name
-                return cls._fetch_files(meta.owner, meta.repo, db_name, branch=meta.branch, local_meta=meta)
+                is_stale = schema_ver != Database.SCHEMA_VERSION
+                return cls._fetch_files(
+                    meta.owner,
+                    meta.repo,
+                    db_name,
+                    branch=meta.branch,
+                    local_meta=None if is_stale else meta,
+                    ignore_local=is_stale,
+                )
 
             with concurrent.futures.ThreadPoolExecutor() as executor:
                 fetched_list = list(executor.map(_fetch_update_one, kwd))
@@ -239,14 +266,29 @@ class DatabaseManager:
                     yield cls._compile_and_save(*fetched)
         else:
             db_path = cls._get_existing_db_path(kwd)
-            json_path = db_path.with_suffix(".json")
-            if json_path.is_file():
-                meta = DatabaseMetadata.from_dict(json.loads(json_path.read_text()))
-            else:
-                meta = pickle.loads(db_path.read_bytes()).metadata
+            meta, schema_ver = cls._read_local_meta(db_path)
+            if meta is None:
+                if (known_info := cls._KNOWN.get(kwd)) is not None:
+                    fetched = cls._fetch_files(*known_info, ignore_local=True)
+                    if fetched is not None:
+                        yield cls._compile_and_save(*fetched)
+                    return
+                raise StaleDatabaseError(
+                    f"Cached database '{kwd}' is unreadable and has no metadata sidecar. "
+                    f"Run 'kaptive db uninstall {kwd}' and re-add it."
+                )
             db_name = Path(meta.genbank).with_suffix("").name
-            if (res := cls.add(meta.owner, meta.repo, db_name, branch=meta.branch, local_meta=meta)) is not None:
-                yield res
+            is_stale = schema_ver != Database.SCHEMA_VERSION
+            fetched = cls._fetch_files(
+                meta.owner,
+                meta.repo,
+                db_name,
+                branch=meta.branch,
+                local_meta=None if is_stale else meta,
+                ignore_local=is_stale,
+            )
+            if fetched is not None:
+                yield cls._compile_and_save(*fetched)
 
     @classmethod
     def install(cls, kwd: str | list[str]) -> Database | None | list[Database | None]:
@@ -311,14 +353,13 @@ class DatabaseManager:
         db_name: str,
         branch: str = "main",
         local_meta: DatabaseMetadata | None = None,
+        ignore_local: bool = False,
     ) -> tuple[str, bytes, bytes] | None:
         r"""Fetch database source files (`.toml` and `.gbk`) from a remote GitHub repository over HTTP.
 
         Fetches the database metadata (`.toml`) first to determine the remote database version. Compares the remote
-        version against `local_meta` (or existing local database metadata on disk). If the local version is already
-        up-to-date ([`parsed_version`][kaptive.db.models.DatabaseMetadata.parsed_version] `>=` remote version), file
-        downloading is skipped and `None` is returned. If the remote version is newer or no local copy exists, the
-        GenBank (`.gbk`) sequence file is downloaded and returned along with the metadata.
+        version against `local_meta` (or existing local database metadata on disk) unless `ignore_local` is `True`.
+        If the local version and schema are already up-to-date, file downloading is skipped and `None` is returned.
 
         Args:
             owner (str): The owner or organization of the GitHub repository (e.g., `'klebgenomics'`).
@@ -327,7 +368,8 @@ class DatabaseManager:
                 (e.g., `'Klebsiella_pneumoniae_Species_Complex_K'`).
             branch (str): The Git branch to fetch from. Defaults to `'main'`.
             local_meta (DatabaseMetadata | None): Pre-loaded metadata of the local installation for version comparison.
-                If `None`, attempts to load local metadata from existing cache files. Defaults to `None`.
+                If `None`, attempts to load local metadata from existing cache files unless `ignore_local` is `True`.
+            ignore_local (bool): If `True`, forces downloading and recompiling regardless of cached version.
 
         Returns:
             tuple[str, bytes, bytes] | None: A tuple containing `(db_name, gbk_bytes, toml_bytes)` if a remote
@@ -336,12 +378,6 @@ class DatabaseManager:
         Raises:
             DatabaseError: If remote files are not found (HTTP 404), an HTTP error occurs, or network connectivity
                 fails.
-
-        See Also:
-            [`DatabaseMetadata`][kaptive.db.models.DatabaseMetadata],
-            [`parsed_version`][kaptive.db.models.DatabaseMetadata.parsed_version],
-            [`DatabaseError`][kaptive.db.models.DatabaseError],
-            [`add`][kaptive.db.manager.DatabaseManager.add]
         """
         base_url = f"https://raw.githubusercontent.com/{owner}/{repo_name}/{branch}"
         toml_url = f"{base_url}/{db_name}.toml"
@@ -358,7 +394,7 @@ class DatabaseManager:
             raise DatabaseError(f"HTTP Error {e.code} fetching {toml_url}: {e.reason}") from e
         except urllib.error.URLError as e:
             raise DatabaseError(
-                f"Network error: Failed to fetch {toml_url}.Ensure you have an active internet connection. ({e.reason})"
+                f"Network error: Failed to fetch {toml_url}. Ensure you have an internet connection. ({e.reason})"
             ) from e
 
         remote_meta_dict = tomllib.loads(toml_bytes.decode("utf-8"))
@@ -366,17 +402,15 @@ class DatabaseManager:
 
         db_keyword = remote_meta.keyword
         db_path = cls._get_db_path(db_keyword)
-        json_path = db_path.with_suffix(".json")
 
-        if local_meta is None and db_path.is_file():
-            if json_path.is_file():
-                local_meta = DatabaseMetadata.from_dict(json.loads(json_path.read_text()))
-            else:
-                local_db = pickle.loads(db_path.read_bytes())
-                local_meta = getattr(local_db, "metadata", None)
+        if not ignore_local:
+            if local_meta is None and db_path.is_file():
+                cached_meta, schema_ver = cls._read_local_meta(db_path)
+                if schema_ver == Database.SCHEMA_VERSION:
+                    local_meta = cached_meta
 
-        if local_meta and local_meta.parsed_version >= remote_meta.parsed_version:
-            return None
+            if local_meta and local_meta.parsed_version >= remote_meta.parsed_version:
+                return None
 
         try:
             with urlopen(gbk_url) as response:
@@ -484,7 +518,8 @@ class DatabaseManager:
     def load(cls, kwd: str) -> Database:
         r"""Load a locally installed, compiled database using its keyword.
 
-        Reads and unpickles the serialized `.pkl` database file from the local cache directory.
+        Reads, unpickles, and validates the schema version of the serialized `.pkl` database file from the local
+        cache directory.
 
         Args:
             kwd (str): The keyword identifier of the database to load (e.g., `'kpsc_k'`).
@@ -494,21 +529,50 @@ class DatabaseManager:
 
         Raises:
             DatabaseError: If the specified database is not installed locally.
+            StaleDatabaseError: If the cached `.pkl` file uses an outdated binary schema.
 
         See Also:
             [`DatabaseManager`][kaptive.db.manager.DatabaseManager],
             [`Database`][kaptive.db.core.Database],
             [`DatabaseError`][kaptive.db.models.DatabaseError]
         """
-        return pickle.loads(cls._get_existing_db_path(kwd).read_bytes())
+        return Database.from_pickle(cls._get_existing_db_path(kwd))
+
+    @classmethod
+    def _rebuild_stale(cls, kwd: str, cause: StaleDatabaseError) -> Database:
+        r"""Re-fetch and recompile a stale cached database in `_DB_DIR`, or raise an actionable error if offline."""
+        db_path = cls._get_db_path(kwd)
+        meta, _ = cls._read_local_meta(db_path)
+        try:
+            if meta is not None:
+                db_name = Path(meta.genbank).with_suffix("").name
+                fetched = cls._fetch_files(meta.owner, meta.repo, db_name, branch=meta.branch, ignore_local=True)
+            elif (known_info := cls._KNOWN.get(kwd)) is not None:
+                fetched = cls._fetch_files(*known_info, ignore_local=True)
+            else:
+                raise StaleDatabaseError(
+                    f"Cached database '{kwd}' uses an outdated Kaptive schema (v{Database.SCHEMA_VERSION} required) "
+                    "and cannot be automatically rebuilt. Run 'kaptive db reset' and re-add the database."
+                ) from cause
+
+            if fetched is None:
+                raise StaleDatabaseError(f"Failed to fetch updated sources for stale database '{kwd}'.") from cause
+            return cls._compile_and_save(*fetched)
+        except DatabaseError as net_err:
+            if isinstance(net_err, StaleDatabaseError):
+                raise
+            raise StaleDatabaseError(
+                f"Cached database '{kwd}' uses an outdated Kaptive binary schema (expected v{Database.SCHEMA_VERSION}) "
+                f"and automatic rebuild failed ({net_err}). Connect to the internet and run 'kaptive db update {kwd}'."
+            ) from net_err
 
     @classmethod
     def get(cls, file_or_keyword: str | Path) -> Database:
         r"""Load a Database from a file path or resolve and load it by keyword.
 
         If `file_or_keyword` points to an existing file, it is loaded directly.
-        Otherwise, it is treated as a keyword. If the keyword is not installed locally,
-        it will be automatically downloaded and installed.
+        Otherwise, it is treated as a keyword: if missing, it is automatically downloaded and installed;
+        if its cached `.pkl` schema is outdated, a warning is emitted and it is automatically rebuilt.
 
         Args:
             file_or_keyword (str | Path): File path or recognized database keyword.
@@ -516,23 +580,32 @@ class DatabaseManager:
         Returns:
             Database: The loaded [`Database`][kaptive.db.core.Database] instance.
         """
-        from kaptive.db.core import Database
-
+        is_explicit_file = False
         try:
             file_path = Path(file_or_keyword)
-            if file_path.is_file():
-                return Database.load(file_path)
+            is_explicit_file = file_path.is_file()
         except (TypeError, ValueError, OSError):
-            pass
+            file_path = Path()
 
+        if is_explicit_file:
+            return Database.load(file_path)
+
+        kwd = str(file_or_keyword)
         try:
-            return cls.load(str(file_or_keyword))
+            return cls.load(kwd)
+        except StaleDatabaseError as stale_err:
+            warnings.warn(
+                f"Cached database '{kwd}' uses an outdated Kaptive binary schema; rebuilding...",
+                UserWarning,
+                stacklevel=2,
+            )
+            return cls._rebuild_stale(kwd, cause=stale_err)
         except DatabaseError:
-            result = cls.install(str(file_or_keyword))
+            result = cls.install(kwd)
             if isinstance(result, list):
                 result = result[0]
             if result is None:
-                return cls.load(str(file_or_keyword))
+                return cls.load(kwd)
             return result
 
     @classmethod
@@ -540,7 +613,7 @@ class DatabaseManager:
         r"""Serialize and save a compiled Database object and its metadata to local storage.
 
         Saves the database as a `.pkl` file named `{keyword}.pkl` in the local cache directory (`_DB_DIR`).
-        Also writes a companion `{keyword}.json` file containing the serialized metadata for fast version checking.
+        Also writes a companion `{keyword}.json` file containing the serialized metadata and binary schema version.
 
         Args:
             db (Database): The compiled [`Database`][kaptive.db.core.Database] object to save.
@@ -554,5 +627,7 @@ class DatabaseManager:
             [`DatabaseMetadata`][kaptive.db.models.DatabaseMetadata]
         """
         db_path = cls._get_db_path(db.metadata.keyword)
-        db_path.with_suffix(".json").write_text(json.dumps(asdict(db.metadata)))
+        sidecar = asdict(db.metadata)
+        sidecar["schema_version"] = db.schema_version
+        db_path.with_suffix(".json").write_text(json.dumps(sidecar))
         return db_path.write_bytes(pickle.dumps(db, protocol=pickle.HIGHEST_PROTOCOL))

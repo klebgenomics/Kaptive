@@ -241,7 +241,10 @@ class LocusComparator:
 
         # Build global sequences to extract metadata
         global_seqs = Sequences.concat(loci) if n_loci > 0 else Sequences.empty()
-        gene_names = np.array(global_seqs.ids, dtype=object)
+        decoded_gene_names = (
+            np.strings.decode(global_seqs.ids, "utf-8") if len(global_seqs.ids) > 0 else np.empty(0, dtype=np.str_)
+        )
+        gene_names = np.asarray(decoded_gene_names, dtype=object)
 
         desc_list = []
         state_list = []
@@ -256,7 +259,9 @@ class LocusComparator:
             if inp.gene_descriptions is not None:
                 raw_desc = np.asarray(inp.gene_descriptions)
                 if raw_desc.dtype.kind in ("S", "a"):
-                    decoded_desc = np.char.decode(raw_desc, "utf-8")
+                    decoded_desc = (
+                        np.strings.decode(raw_desc, "utf-8") if raw_desc.size > 0 else np.empty(0, dtype=np.str_)
+                    )
                     d_arr = np.asarray(decoded_desc, dtype=object)
                 elif raw_desc.dtype == object or any(isinstance(x, (bytes, np.bytes_)) for x in raw_desc.flat):
                     decoded_list = [

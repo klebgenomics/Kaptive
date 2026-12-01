@@ -16,12 +16,13 @@ from lzma import open as lzopen
 from pathlib import Path
 from re import compile as re_compile
 from types import TracebackType
-from typing import IO, TYPE_CHECKING, Any, ClassVar, Self
+from typing import IO, Any, ClassVar, Self
+
+import numpy as np
+import numpy.typing as npt
+from rammappy import Index, parse_fasta_bytes
 
 from kaptive.core.seq import SeqRecord, Sequences
-
-if TYPE_CHECKING:
-    from rammappy import Index
 
 
 # Classes --------------------------------------------------------------------------------------------------------------
@@ -43,11 +44,10 @@ class FastaReader(Iterator[SeqRecord]):
             handle (IO[bytes]): Open binary file-like object containing FASTA data.
         """
         self._handle = handle
-        import rammappy
 
         # Read the entire stream and parse using rammappy's high-performance Rust parser
-        self._parsed = rammappy.fasta.parse_fasta_bytes(self._handle.read())
-        self._generator = (SeqRecord(seq=seq, id=name) for name, seq in self._parsed)
+        self._parsed = parse_fasta_bytes(self._handle.read())
+        self._generator = (SeqRecord.from_buffer(rec.name, rec.sequence_view) for rec in self._parsed)
 
     def __enter__(self) -> Self:
         r"""Enter the runtime context for the FASTA reader.
@@ -107,23 +107,24 @@ class GenomeAssembly:
         id (str): Unique genome assembly identifier.
         contigs (Sequences): Structure-of-Arrays container [`Sequences`][kaptive.core.seq.Sequences]
             holding all contig sequences.
-        id_map (dict[str, int]): Mapping from contig ID to sequence index offset within `contigs`.
-        rammappy_index (Any): Lazy-cached `rammappy.Index` object for sequence lookups.
+        id_map (dict[bytes, int]): Mapping from contig byte ID to sequence index within `contigs`.
     """
 
     _SEQUENCE_FILE_REGEX = re_compile(r"\.(?P<ext>f(asta|a|na|fn|as))(\.(?P<compression>gz|bz2|xz))?$")
     _OPENERS: ClassVar[dict[str, Callable[..., Any]]] = {"gz": gzopen, "bz2": bzopen, "xz": lzopen}
     id: str
     contigs: Sequences
-    id_map: dict[str, int] = field(init=False, repr=False, hash=False, compare=False)
-    rammappy_index: Index | None = field(default=None, init=False, repr=False, hash=False, compare=False)
+    id_map: dict[bytes, int] = field(init=False, repr=False, hash=False, compare=False)
+    _rammappy_indices: dict[tuple[int, int], Index] = field(
+        default_factory=dict, init=False, repr=False, hash=False, compare=False
+    )
     _index_lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, hash=False, compare=False
     )
 
     def __post_init__(self) -> None:
         r"""Initialize derived fields such as `id_map` after dataclass creation."""
-        object.__setattr__(self, "id_map", {name: i for i, name in enumerate(self.contigs.ids)})
+        object.__setattr__(self, "id_map", {bytes(name): i for i, name in enumerate(self.contigs.ids.tolist())})
 
     @classmethod
     def ensure(cls, genome: GenomeAssembly | str | Path | IO[bytes]) -> Self:
@@ -168,14 +169,14 @@ class GenomeAssembly:
         """
         return self.id
 
-    def __getitem__(self, item: str) -> bytes:
-        r"""Retrieve raw sequence bytes for a contig by its identifier.
+    def __getitem__(self, item: bytes) -> npt.NDArray[np.uint8]:
+        r"""Retrieve a read-only `uint8` sequence view for a contig by its byte identifier.
 
         Args:
-            item (str): Contig identifier string.
+            item (bytes): Contig identifier byte string.
 
         Returns:
-            bytes: Contig sequence bytes.
+            npt.NDArray[np.uint8]: Zero-copy contig `uint8` sequence array view.
 
         Raises:
             KeyError: If `item` is not a recognized contig identifier in `id_map`.
@@ -183,22 +184,36 @@ class GenomeAssembly:
         idx = self.id_map[item]
         offset_val = self.contigs.offsets[idx]
         length_val = self.contigs.lengths[idx]
-        return self.contigs.seqs[offset_val : offset_val + length_val].tobytes()
+        return self.contigs.seqs[offset_val : offset_val + length_val]
 
-    def get_rammappy_index(self) -> Index:
-        r"""Lazily build and return a thread-safe cached `rammappy.Index` for the assembly.
+    @property
+    def rammappy_index(self) -> Index | None:
+        r"""Most recently cached `rammappy.Index` if one has been built, else `None`."""
+        return next(reversed(self._rammappy_indices.values()), None)
+
+    def get_rammappy_index(self, *, k: int = 15, w: int = 10, threads: int = 1) -> Index:
+        r"""Lazily build and return a thread-safe `(k, w)`-keyed cached `rammappy.Index` for the assembly.
+
+        Args:
+            k (int): Minimizer k-mer length. Defaults to `15`.
+            w (int): Minimizer window length. Defaults to `10`.
+            threads (int): Number of worker threads used if building the index (`0` for all cores).
+                Defaults to `1`.
 
         Returns:
-            Index: The compiled `rammappy.Index` instance.
+            Index: The compiled `rammappy.Index` instance for `(k, w)`.
         """
-        if (idx := self.rammappy_index) is None:
+        key = (int(k), int(w))
+        if (idx := self._rammappy_indices.get(key)) is None:
             with self._index_lock:
-                if (idx := self.rammappy_index) is None:
-                    import rammappy
-
-                    contig_seqs = [(c.id.encode(), c.seq) for c in self.contigs]
-                    idx = rammappy.Index.build(contig_seqs)
-                    object.__setattr__(self, "rammappy_index", idx)
+                if (idx := self._rammappy_indices.get(key)) is None:
+                    idx = Index.build(
+                        [(rec.id, rec.seq) for rec in self.contigs],
+                        k=key[0],
+                        w=key[1],
+                        threads=threads,
+                    )
+                    self._rammappy_indices[key] = idx
         return idx
 
     @classmethod
@@ -250,4 +265,4 @@ class GenomeAssembly:
         Returns:
             GenomeAssembly: Constructed [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly] instance.
         """
-        return cls(id_, Sequences.from_records(list(records)))
+        return cls(id_, Sequences.from_records(records))

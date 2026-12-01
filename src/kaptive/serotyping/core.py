@@ -17,6 +17,7 @@ import numpy as np
 import numpy.typing as npt
 import rammappy
 from rammappy.align import Aligner
+from rammappy.options import MapOptions
 
 from kaptive import __version__
 from kaptive.core.alignment import Alignments
@@ -60,6 +61,7 @@ class Serotyper:
         scoring_metric (str): Scoring metric used for locus scoring (default `"scores"`).
         min_gene_coverage (float): Minimum query coverage fraction required for gene alignments to be considered valid.
         partial_edge_tolerance (int): Base pair distance tolerance from contig boundaries for identifying partial genes.
+        threads (int): Number of worker threads for `rammappy` indexing and alignment (`0` for all cores).
     """
 
     def __init__(
@@ -72,6 +74,7 @@ class Serotyper:
         scoring_metric: str = "scores",
         min_gene_coverage: float = 0.20,
         partial_edge_tolerance: int = 5,
+        threads: int = 1,
     ) -> None:
         r"""Initialize the serotyping engine with a reference database and search parameters.
 
@@ -90,6 +93,7 @@ class Serotyper:
                 Defaults to `0.20`.
             partial_edge_tolerance (int): Distance tolerance in base pairs from contig edges to classify a hit
                 as partial. Defaults to `5`.
+            threads (int): Number of worker threads for `rammappy` (`0` for all available cores). Defaults to `1`.
         """
         self._db: Database = db
         self.max_other_genes: int = max_other_genes
@@ -99,6 +103,7 @@ class Serotyper:
         self.scoring_metric: str = scoring_metric
         self.min_gene_coverage: float = min_gene_coverage
         self.partial_edge_tolerance: int = partial_edge_tolerance
+        self.threads: int = threads
         self._protein_aligner = PairwiseAligner()
 
         # Count expected genes per locus for weighting and mark Extra-genes pseudo-loci
@@ -117,21 +122,101 @@ class Serotyper:
         expected_per_locus.flags.writeable = False
         self._expected_genes_per_locus: npt.NDArray[np.float32] = expected_per_locus
 
-        # Prepare immutable metadata tuples for alignment iterator parsing
-        self._gene_seqs: tuple[tuple[bytes, bytes], ...] = tuple(
-            (
-                str(i).encode(),
-                bytes(
-                    self._db.genes.seqs[
-                        self._db.genes.offsets[i] : self._db.genes.offsets[i] + self._db.genes.lengths[i]
-                    ]
-                ),
+        ref_prot_lengths = np.maximum(self._db.genes.translate(to_stop=True).lengths, 1).astype(np.float32)
+        ref_prot_lengths.flags.writeable = False
+        self._ref_prot_lengths: npt.NDArray[np.float32] = ref_prot_lengths
+
+        # Derive mathematically calibrated (k, w, min_cnt, min_chain_score) from database properties
+        self._k: int
+        self._w: int
+        self._min_cnt: int
+        self._min_chain_score: int
+        self._k, self._w, self._min_cnt, self._min_chain_score = self._db.optimal_seeding_params()
+
+        base_opts = MapOptions.from_preset(self.preset, k=self._k, w=self._w)
+        self._map_options: MapOptions = (
+            base_opts.replace(
+                chaining=base_opts.chaining.replace(
+                    min_cnt=self._min_cnt,
+                    min_chain_score=self._min_chain_score,
+                )
             )
-            for i in range(len(self._db.genes))
+            if self.preset is None
+            else base_opts
         )
-        self._gene_meta: list[tuple[str, int]] = [
-            (str(i), int(self._db.genes.lengths[i])) for i in range(len(self._db.genes))
-        ]
+
+        # Deduplicate byte-identical gene sequences with CSR mapping back to global db.genes indices
+        buckets: dict[bytes, list[int]] = {}
+        uniq_queries: list[tuple[bytes, npt.NDArray[np.uint8]]] = []
+        for g_idx, rec in enumerate(self._db.genes):
+            key = bytes(rec.seq)
+            if key not in buckets:
+                buckets[key] = [g_idx]
+                uniq_queries.append((rec.id, rec.seq))
+            else:
+                buckets[key].append(g_idx)
+
+        uniq_offsets = np.zeros(len(uniq_queries) + 1, dtype=np.int32)
+        flat_gene_ids: list[int] = []
+        for u_i, g_list in enumerate(buckets.values()):
+            uniq_offsets[u_i] = len(flat_gene_ids)
+            flat_gene_ids.extend(g_list)
+        uniq_offsets[len(uniq_queries)] = len(flat_gene_ids)
+        uniq_offsets.flags.writeable = False
+
+        uniq_flat_arr = np.array(flat_gene_ids, dtype=np.int32)
+        uniq_flat_arr.flags.writeable = False
+        uniq_lens_arr = np.array([len(seq) for _, seq in uniq_queries], dtype=np.int32)
+        uniq_lens_arr.flags.writeable = False
+        uniq_names_placeholder = np.empty(len(uniq_queries), dtype="S1")
+        uniq_names_placeholder.flags.writeable = False
+
+        self._uniq_gene_seqs: tuple[tuple[bytes, npt.NDArray[np.uint8]], ...] = tuple(uniq_queries)
+        self._uniq_gene_lengths: npt.NDArray[np.int32] = uniq_lens_arr
+        self._uniq_names_placeholder: npt.NDArray[np.bytes_] = uniq_names_placeholder
+        self._uniq_offsets: npt.NDArray[np.int32] = uniq_offsets
+        self._uniq_flat_gene_ids: npt.NDArray[np.int32] = uniq_flat_arr
+
+    def _expand_unique_gene_alignments(self, uniq_alns: Alignments) -> Alignments:
+        r"""Expand alignments over deduplicated unique gene sequences back to global `db.genes` indices."""
+        if len(uniq_alns) == 0:
+            return Alignments.empty()
+        u_ids = uniq_alns.q_name_ids
+        counts = self._uniq_offsets[u_ids + 1] - self._uniq_offsets[u_ids]
+        rep_aln_idx = np.repeat(np.arange(len(uniq_alns), dtype=np.int32), counts)
+
+        group_starts = np.zeros(len(counts), dtype=np.int32)
+        if len(counts) > 1:
+            np.cumsum(counts[:-1], out=group_starts[1:])
+        intra = np.arange(len(rep_aln_idx), dtype=np.int32) - np.repeat(group_starts, counts)
+        global_gene_ids = self._uniq_flat_gene_ids[np.repeat(self._uniq_offsets[u_ids], counts) + intra]
+
+        sliced = uniq_alns[rep_aln_idx]
+        return Alignments(
+            q_name_ids=global_gene_ids,
+            q_names_dict=self._db.genes.ids,
+            q_lengths=self._db.genes.lengths[global_gene_ids],
+            q_starts=sliced.q_starts,
+            q_ends=sliced.q_ends,
+            t_name_ids=sliced.t_name_ids,
+            t_names_dict=sliced.t_names_dict,
+            t_lengths=sliced.t_lengths,
+            t_starts=sliced.t_starts,
+            t_ends=sliced.t_ends,
+            strands=sliced.strands,
+            lengths=sliced.lengths,
+            matches=sliced.matches,
+            mismatches=sliced.mismatches,
+            scores=sliced.scores,
+            qualities=sliced.qualities,
+            cigars=sliced.cigars,
+            is_primary=sliced.is_primary,
+            is_supplementary=sliced.is_supplementary,
+            is_spliced=sliced.is_spliced,
+            divergence=sliced.divergence,
+            cs=sliced.cs,
+            md=sliced.md,
+        )
 
     def align_genes(self, genome: GenomeAssembly | str | Path) -> Alignments:
         r"""Map all reference database genes against `genome` and return raw `Alignments`.
@@ -143,15 +228,25 @@ class Serotyper:
             Alignments: Unfiltered gene-to-contig [`Alignments`][kaptive.core.alignment.Alignments] batch.
         """
         genome_obj = GenomeAssembly.ensure(genome)
-        contig_index = genome_obj.get_rammappy_index()
-        aligner = Aligner(index=contig_index, preset=None, do_cigar=True, do_cs=False, do_md=False)
-        opts = aligner.options
-        opts.filtering.best_n = 50000
-        opts.filtering.pri_ratio = 0.0
-        aligner.options = opts
-
-        gene_aln_batch = aligner.map_batch(self._gene_seqs)
-        return Alignments.from_mapping_iterators(self._gene_meta, gene_aln_batch)
+        if len(self._uniq_gene_seqs) == 0 or len(genome_obj.contigs) == 0:
+            return Alignments.empty()
+        contig_index = genome_obj.get_rammappy_index(k=self._k, w=self._w, threads=self.threads)
+        aligner = Aligner(
+            index=contig_index,
+            options=self._map_options,
+            do_cigar=True,
+            do_cs=False,
+            do_md=False,
+            threads=self.threads,
+        )
+        batch = aligner.map_batch(self._uniq_gene_seqs)
+        uniq_alns = Alignments.from_mapping_batch(
+            q_names_dict=self._uniq_names_placeholder,
+            q_lengths_by_query=self._uniq_gene_lengths,
+            t_names_dict=genome_obj.contigs.ids,
+            batch=batch,
+        )
+        return self._expand_unique_gene_alignments(uniq_alns)
 
     def score_and_reconstruct(
         self,
@@ -172,33 +267,42 @@ class Serotyper:
             return None
 
         # Calculate total coverage per gene across all alignments for reporting
-        q_indices = gene_alns.q_names.astype(np.int32)
+        q_indices = gene_alns.q_name_ids
         q_lengths = gene_alns.q_aln_lens
         total_q_covs = np.zeros(len(self._db.genes), dtype=np.float32)
         if len(q_indices) > 0:
             np.add.at(total_q_covs, q_indices, q_lengths)
         total_q_covs /= self._db.genes.lengths
 
-        # Scoring phase ------------------------------------------------------------------------------------------------
+        # Stage 1: Gene-level candidate scoring ------------------------------------------------------------------------
         locus_scores = np.zeros(len(self._db.loci), dtype=np.float64)
         locus_counts = np.zeros(len(self._db.loci), dtype=np.float32)
 
         q_covs = gene_alns.q_covs
         valid_cov_mask = q_covs >= self.min_gene_coverage
-        if bool(np.any(valid_cov_mask)):
-            valid_alns = gene_alns[valid_cov_mask]
+        cov_filtered_alns = gene_alns[valid_cov_mask]
+        if len(cov_filtered_alns) > 0:
             valid_q_covs = q_covs[valid_cov_mask]
-            valid_gene_indices = valid_alns.q_names.astype(np.int32)
+            valid_scores = cov_filtered_alns.scores
+            valid_q_lens = cov_filtered_alns.q_lengths
+            valid_gene_indices = cov_filtered_alns.q_name_ids
 
-            # Sort to find the best alignment per gene (highest q_cov, tie-breaker: highest score)
-            order = np.lexsort((-valid_alns.scores, -valid_q_covs, valid_gene_indices))
+            # Sort to find the best alignment per gene (highest DP score, tie-breaker: highest q_cov)
+            order = np.lexsort((-valid_q_covs, -valid_scores, valid_gene_indices))
             valid_gene_indices = valid_gene_indices[order]
             valid_q_covs = valid_q_covs[order]
+            valid_scores = valid_scores[order]
+            valid_q_lens = valid_q_lens[order]
 
             # Take the first (best) alignment for each gene
             _, unique_indices = np.unique(valid_gene_indices, return_index=True)
             best_gene_indices = valid_gene_indices[unique_indices]
-            best_q_covs = valid_q_covs[unique_indices]
+            if self.scoring_metric == "scores":
+                best_weights = np.maximum(0.0, valid_scores[unique_indices].astype(np.float64)) / np.maximum(
+                    1, valid_q_lens[unique_indices]
+                )
+            else:
+                best_weights = valid_q_covs[unique_indices]
 
             valid_locus_indices = self._db.gene_locus_indices[best_gene_indices]
             valid_not_extra = ~self._db.extra_genes[best_gene_indices]
@@ -206,7 +310,7 @@ class Serotyper:
             np.add.at(
                 locus_scores,
                 valid_locus_indices[valid_not_extra],
-                best_q_covs[valid_not_extra],
+                best_weights[valid_not_extra],
             )
             matched_expected_genes = best_gene_indices[valid_not_extra]
             np.add.at(locus_counts, self._db.gene_locus_indices[matched_expected_genes], 1.0)
@@ -215,102 +319,227 @@ class Serotyper:
         final_locus_scores = locus_scores * (locus_completeness**3)
         final_locus_scores[self._extra_locus_mask] = -1.0
 
-        best_locus_idx = int(np.argmax(final_locus_scores))
-        best_locus_name = self._db.loci.ids[best_locus_idx]
+        # Adaptive shortlist: all non-extra loci within >= 80% of max gene-stage score (capped at 8)
+        max_gene_score = float(np.max(final_locus_scores))
+        if max_gene_score > 0.0:
+            cand_mask = (final_locus_scores >= 0.80 * max_gene_score) & (~self._extra_locus_mask)
+            cand_indices = np.flatnonzero(cand_mask)
+            cand_indices = cand_indices[np.argsort(-final_locus_scores[cand_indices])][:8]
+        else:
+            cand_indices = np.array([int(np.argmax(final_locus_scores))], dtype=np.intp)
 
-        # Reconstruction phase -----------------------------------------------------------------------------------------
-        valid_alns = gene_alns
+        # Stage 2: Full-length locus discrimination & LocusPieces reconstruction ---------------------------------------
+        best_locus_idx = int(cand_indices[0])
+        best_dp_score = -1
+        best_piece_tuples: tuple[list[int], list[int], list[int], list[int]] = ([], [], [], [])
 
-        # Cull alignments, prioritizing genes belonging to the best match locus
-        valid_indices = valid_alns.q_names.astype(np.int32)
-        priority_mask = self._db.gene_locus_indices[valid_indices] == best_locus_idx
+        if len(genome.contigs) > 0 and max_gene_score > 0.0:
+            contig_index = genome.get_rammappy_index(k=self._k, w=self._w, threads=self.threads)
+            locus_aligner = Aligner(
+                index=contig_index,
+                options=self._map_options,
+                do_cigar=True,
+                do_cs=False,
+                do_md=False,
+                threads=self.threads,
+            )
+            cand_queries = [(self._db.loci[int(c)].id, self._db.loci[int(c)].seq) for c in cand_indices]
+            loc_batch = locus_aligner.map_batch(cand_queries)
+            loc_alns = Alignments.from_mapping_batch(
+                q_names_dict=self._db.loci.ids[cand_indices],
+                q_lengths_by_query=self._db.loci.lengths[cand_indices],
+                t_names_dict=genome.contigs.ids,
+                batch=loc_batch,
+            )
+            if len(loc_alns) > 0:
+                loc_alns = loc_alns.cull_overlaps(
+                    by_query=False,
+                    group_by=loc_alns.q_name_ids,
+                    max_overlap_fraction=0.1,
+                )
+                loc_alns = loc_alns.cull_overlaps(by_query=True, max_overlap_fraction=0.1)
 
-        culled_alns = valid_alns.cull_overlaps(by_query=False, priority_mask=priority_mask, max_overlap_fraction=0.1)
+                for local_i, global_l_idx_np in enumerate(cand_indices):
+                    g_l_idx = int(global_l_idx_np)
+                    sub = loc_alns[loc_alns.q_name_ids == local_i]
+                    if len(sub) == 0:
+                        continue
+
+                    # Guard 1: Merge co-linear hits on the same contig and strand within db.max_locus_length
+                    group_key = sub.t_name_ids * 2 + (sub.strands > 0).astype(np.int32)
+                    cluster_ids = sub.to_intervals(by_query=False).cluster_spatial(
+                        tolerance=self._db.max_locus_length,
+                        group_by=group_key,
+                    )
+
+                    exp_g_mask = (self._db.gene_locus_indices[cov_filtered_alns.q_name_ids] == g_l_idx) & (
+                        ~self._db.extra_genes[cov_filtered_alns.q_name_ids]
+                    )
+                    exp_va = cov_filtered_alns[exp_g_mask]
+                    if len(exp_va) > 0:
+                        eo = np.lexsort((-exp_va.scores, exp_va.q_name_ids))
+                        _, eu = np.unique(exp_va.q_name_ids[eo], return_index=True)
+                        prim_exp = exp_va[eo[eu]]
+                    else:
+                        prim_exp = Alignments.empty()
+
+                    p_ctgs: list[int] = []
+                    p_starts: list[int] = []
+                    p_ends: list[int] = []
+                    p_strands: list[int] = []
+                    p_qorder: list[int] = []
+                    cand_dp_score = 0
+
+                    for cid in np.unique(cluster_ids):
+                        cm = cluster_ids == cid
+                        ctg_id = int(sub.t_name_ids[cm][0])
+                        st = int(np.min(sub.t_starts[cm]))
+                        en = int(np.max(sub.t_ends[cm]))
+                        strand_val = int(sub.strands[cm][0])
+                        piece_score = int(np.sum(sub.scores[cm]))
+
+                        if len(prim_exp) > 0:
+                            has_gene = bool(
+                                np.any(
+                                    (prim_exp.t_name_ids == ctg_id)
+                                    & (prim_exp.t_starts <= en)
+                                    & (prim_exp.t_ends >= st)
+                                )
+                            )
+                            if not has_gene:
+                                continue
+
+                        cand_dp_score += piece_score
+                        p_ctgs.append(ctg_id)
+                        p_starts.append(st)
+                        p_ends.append(en)
+                        p_strands.append(strand_val)
+                        p_qorder.append(int(np.min(sub.q_starts[cm])))
+
+                    if p_ctgs and cand_dp_score > best_dp_score:
+                        best_dp_score = cand_dp_score
+                        best_locus_idx = g_l_idx
+                        ord_p = np.argsort(p_qorder)
+                        best_piece_tuples = (
+                            [p_ctgs[i] for i in ord_p],
+                            [p_starts[i] for i in ord_p],
+                            [p_ends[i] for i in ord_p],
+                            [p_strands[i] for i in ord_p],
+                        )
+
+        best_locus_name = self._db.loci.ids[best_locus_idx].decode("utf-8")
+        best_locus_score_val = float(best_dp_score) if best_dp_score >= 0 else float(final_locus_scores[best_locus_idx])
+
+        # Operon-overlap-safe gene culling (excluding internal micro-hits below min_gene_coverage,
+        # while preserving contig-edge partial gene fragments of any length):
+        # 1) Cull duplicate hits of the same expected gene at 0.10, and distinct expected genes at 0.50
+        # 2) Cull unexpected/extra hits at 0.10 internally and against all kept expected hits
+        kept_alns = (
+            gene_alns[valid_cov_mask | gene_alns.is_partial(self.partial_edge_tolerance)]
+            if len(gene_alns) > 0
+            else gene_alns
+        )
+        raw_gene_ids = kept_alns.q_name_ids
+        exp_raw_mask = (self._db.gene_locus_indices[raw_gene_ids] == best_locus_idx) & (
+            ~self._db.extra_genes[raw_gene_ids]
+        )
+        exp_culled = kept_alns[exp_raw_mask]
+        if len(exp_culled) > 1:
+            exp_culled = exp_culled.cull_overlaps(
+                by_query=False,
+                group_by=exp_culled.q_name_ids,
+                max_overlap_fraction=0.1,
+            )
+            exp_culled = exp_culled.cull_overlaps(by_query=False, max_overlap_fraction=0.5)
+
+        other_culled = kept_alns[~exp_raw_mask]
+        if len(other_culled) > 1:
+            other_culled = other_culled.cull_overlaps(by_query=False, max_overlap_fraction=0.1)
+        if len(exp_culled) > 0 and len(other_culled) > 0:
+            same_t = other_culled.t_name_ids[:, None] == exp_culled.t_name_ids[None, :]
+            ov = np.minimum(other_culled.t_ends[:, None], exp_culled.t_ends[None, :]) - np.maximum(
+                other_culled.t_starts[:, None], exp_culled.t_starts[None, :]
+            )
+            shorter = np.minimum(
+                (other_culled.t_ends - other_culled.t_starts)[:, None],
+                (exp_culled.t_ends - exp_culled.t_starts)[None, :],
+            )
+            drop_other = np.any(same_t & (ov > 0) & ((ov / np.maximum(1, shorter)) > 0.1), axis=1)
+            other_culled = other_culled[~drop_other]
+
+        culled_alns = (
+            Alignments.concat([exp_culled, other_culled]) if (len(exp_culled) + len(other_culled)) > 0 else exp_culled
+        )
 
         # Re-extract arrays for the culled batch
-        culled_gene_indices = culled_alns.q_names.astype(np.int32)
-        t_indices = np.array([genome.id_map[n] for n in culled_alns.t_names], dtype=np.uint32)
-        # Cluster intervals by contig using max_locus_length as tolerance
+        culled_gene_indices = culled_alns.q_name_ids
+        t_indices = culled_alns.t_name_ids.astype(np.uint32)
         culled_intervals = culled_alns.to_intervals(by_query=False)
-        piece_ids = culled_intervals.cluster_spatial(tolerance=self._db.max_locus_length, group_by=t_indices)
-
-        # Identify expected genes and the clusters they fall into
         is_expected = (self._db.gene_locus_indices[culled_gene_indices] == best_locus_idx) & ~self._db.extra_genes[
             culled_gene_indices
         ]
-        valid_cluster_ids = np.unique(piece_ids[is_expected])
         is_extra = self._db.extra_genes[culled_gene_indices]
-
-        # Calculate gene alignment coverages based on total coverage across all non-overlapping fragments
         coverages = np.clip(total_q_covs[culled_gene_indices] * 100.0, 0.0, 100.0)
 
-        # Identify the primary hit for each expected gene for bounding box calculation
-        primary_expected = np.zeros(len(culled_alns), dtype=bool)
-        is_expected_hits = np.where(is_expected)[0]
-        if len(is_expected_hits) > 0:
-            exp_gene_indices = culled_gene_indices[is_expected_hits]
-            exp_scores = culled_alns.scores[is_expected_hits]
-            order = np.lexsort((-exp_scores, exp_gene_indices))
-            sorted_exp_gene_indices = exp_gene_indices[order]
-            _, unique_indices = np.unique(sorted_exp_gene_indices, return_index=True)
-            best_hits = is_expected_hits[order[unique_indices]]
-            primary_expected[best_hits] = True
+        # Guard 2: Extreme-divergence fallback if 0 full-locus pieces survived (e.g. 35% SNP divergence)
+        if best_piece_tuples[0]:
+            l_ctg_indices, l_starts, l_ends, l_strands = best_piece_tuples
+            locus_pieces = LocusPieces(
+                ctg_indices=np.array(l_ctg_indices, dtype=np.uint32),
+                starts=np.array(l_starts, dtype=np.int32),
+                ends=np.array(l_ends, dtype=np.int32),
+                strands=np.array(l_strands, dtype=np.int8),
+            )
+        else:
+            piece_ids = culled_intervals.cluster_spatial(tolerance=self._db.max_locus_length, group_by=t_indices)
+            valid_cluster_ids = np.unique(piece_ids[is_expected])
+            primary_expected = np.zeros(len(culled_alns), dtype=bool)
+            is_expected_hits = np.where(is_expected)[0]
+            if len(is_expected_hits) > 0:
+                exp_gene_indices = culled_gene_indices[is_expected_hits]
+                exp_scores = culled_alns.scores[is_expected_hits]
+                order = np.lexsort((-exp_scores, exp_gene_indices))
+                _, unique_indices = np.unique(exp_gene_indices[order], return_index=True)
+                primary_expected[is_expected_hits[order[unique_indices]]] = True
 
-        # Construct bounding locus pieces from valid pieces
-        l_ctg_indices, l_starts, l_ends, l_strands = [], [], [], []
-        l_expected_means = []
-        for c_id in valid_cluster_ids:
-            piece_mask = piece_ids == c_id
+            fb_ctgs: list[int] = []
+            fb_starts: list[int] = []
+            fb_ends: list[int] = []
+            fb_strands: list[int] = []
+            fb_expected_means: list[float] = []
+            for c_id in valid_cluster_ids:
+                piece_mask = piece_ids == c_id
+                piece_primary = piece_mask & primary_expected
+                if np.any(piece_primary):
+                    fb_ctgs.append(int(t_indices[piece_mask][0]))
+                    fb_starts.append(int(np.min(culled_intervals.starts[piece_primary])))
+                    fb_ends.append(int(np.max(culled_intervals.ends[piece_primary])))
+                    exp_genes = culled_gene_indices[piece_primary]
+                    fb_expected_means.append(float(np.mean(self._db.gene_positions[exp_genes])))
+                    exp_strands = self._db.gene_intervals.strands[exp_genes]
+                    found_strands = culled_alns.strands[piece_primary]
+                    fb_strands.append(-1 if np.sum(found_strands * exp_strands) < 0 else 1)
 
-            piece_primary = piece_mask & primary_expected
-            if np.any(piece_primary):
-                ctg_idx = t_indices[piece_mask][0]
-                l_ctg_indices.append(ctg_idx)
-                start = np.min(culled_intervals.starts[piece_primary])
-                end = np.max(culled_intervals.ends[piece_primary])
-                l_starts.append(start)
-                l_ends.append(end)
+            piece_order = np.argsort(fb_expected_means)
+            locus_pieces = LocusPieces(
+                ctg_indices=np.array(fb_ctgs, dtype=np.uint32)[piece_order],
+                starts=np.array(fb_starts, dtype=np.int32)[piece_order],
+                ends=np.array(fb_ends, dtype=np.int32)[piece_order],
+                strands=np.array(fb_strands, dtype=np.int8)[piece_order],
+            )
 
-                exp_genes = culled_gene_indices[piece_primary]
-                l_expected_means.append(np.mean(self._db.gene_positions[exp_genes]))
-
-                exp_strands = self._db.gene_intervals.strands[exp_genes]
-                found_strands = culled_alns.strands[piece_primary]
-                if np.sum(found_strands * exp_strands) < 0:
-                    l_strands.append(-1)
-                else:
-                    l_strands.append(1)
-
-        # Recompute is_inside using the strict expected boundaries
+        # Compute is_inside against reconstructed locus_pieces
         is_inside = np.zeros(len(culled_alns), dtype=bool)
-        for ctg_idx, start, end in zip(l_ctg_indices, l_starts, l_ends):
+        for ctg_idx, start, end in zip(locus_pieces.ctg_indices, locus_pieces.starts, locus_pieces.ends):
             on_ctg = t_indices == ctg_idx
-            # An alignment is inside if it overlaps the bounding region
-            inside_this = on_ctg & (culled_intervals.starts <= end) & (culled_intervals.ends >= start)
-            is_inside |= inside_this
+            is_inside |= on_ctg & (culled_intervals.starts <= end) & (culled_intervals.ends >= start)
 
-        # Sort pieces by expected mean position
-        piece_order = np.argsort(l_expected_means)
-
-        locus_pieces = LocusPieces(
-            ctg_indices=np.array(l_ctg_indices, dtype=np.uint32)[piece_order],
-            starts=np.array(l_starts, dtype=np.int32)[piece_order],
-            ends=np.array(l_ends, dtype=np.int32)[piece_order],
-            strands=np.array(l_strands, dtype=np.int8)[piece_order],
-        )
-
-        # Identify missing expected genes
+        # Calculate actual locus completeness from expected genes found inside the reconstructed locus
         expected_genes_mask = (self._db.gene_locus_indices == best_locus_idx) & ~self._db.extra_genes
-        expected_gene_indices = np.where(expected_genes_mask)[0]
-        # Which ones did we find inside the locus?
-        found_expected_gene_indices = culled_gene_indices[is_expected & is_inside]
-        missing_indices = np.setdiff1d(expected_gene_indices, found_expected_gene_indices, assume_unique=True)
-        missing_expected_genes = tuple(self._db.genes.ids[i] for i in missing_indices)
-
-        # Calculate actual completeness based on reconstructed locus
-        actual_locus_completeness = (
-            1.0 - (len(missing_indices) / len(expected_gene_indices)) if len(expected_gene_indices) > 0 else 1.0
-        )
+        expected_gene_indices = np.flatnonzero(expected_genes_mask)
+        expected_gene_count = len(expected_gene_indices)
+        found_inside_unique = np.unique(culled_gene_indices[is_expected & is_inside])
+        actual_locus_completeness = len(found_inside_unique) / expected_gene_count if expected_gene_count > 0 else 1.0
 
         gene_hits = GeneHits(
             gene_indices=culled_gene_indices,
@@ -325,18 +554,9 @@ class Serotyper:
             is_extra=is_extra,
             expected_positions=self._db.gene_positions[culled_gene_indices].astype(np.int32),
             expected_strands=self._db.gene_intervals.strands[culled_gene_indices],
-            gene_ids=np.array([self._db.genes.ids[i].encode("utf-8") for i in culled_gene_indices], dtype="S32"),
-            cluster_names=np.array(
-                [self._db.cluster_keys[self._db.gene_cluster_ids[i]].encode("utf-8") for i in culled_gene_indices],
-                dtype="S10",
-            ),
-            product_descriptions=np.array(
-                [
-                    self._db.description_keys[self._db.gene_description_ids[i]].encode("utf-8")
-                    for i in culled_gene_indices
-                ],
-                dtype="S64",
-            ),
+            gene_ids=self._db.genes.ids[culled_gene_indices],
+            cluster_names=self._db.cluster_keys[self._db.gene_cluster_ids[culled_gene_indices]],
+            product_descriptions=self._db.description_keys[self._db.gene_description_ids[culled_gene_indices]],
             coverages=coverages,
         )
 
@@ -364,7 +584,7 @@ class Serotyper:
         gene_seqs = genome.contigs.extract_intervals(  # Extract gene nucleotides from their contigs
             gene_hits.t_indices,
             gene_hits.t_intervals,
-            new_ids=tuple(self._db.genes.ids[i] for i in gene_hits.gene_indices),
+            new_ids=self._db.genes.ids[gene_hits.gene_indices],
         )
         # Translate nucleotides to amino acids, compensating for the reading frames of the alignments
         # Truncate at the first stop codon to match Old Kaptive's behavior, which prevents frameshifts
@@ -374,11 +594,11 @@ class Serotyper:
         # Initialize states
         gene_states = np.full(len(gene_hits), GeneState.NORMAL.value, dtype=np.int8)
         is_partial = culled_alns.is_partial(self.partial_edge_tolerance)
-        db_gene_lengths = self._db.genes.lengths[gene_hits.gene_indices]
+        ref_prot_lengths = self._ref_prot_lengths[gene_hits.gene_indices]
 
         # In Old Kaptive, truncation was calculated based on the *translated protein* length
-        # (up to the first stop codon) divided by the reference protein length.
-        prot_covs = (prot_seqs.lengths * 3.0) / db_gene_lengths
+        # (up to the first stop codon) divided by the stop-stripped reference protein length.
+        prot_covs = prot_seqs.lengths / ref_prot_lengths
 
         # We must also update the coverage to reflect the protein coverage, so it prints correctly in the output
         gene_hits.coverages[:] = np.clip(prot_covs * 100.0, 0.0, 100.0)
@@ -401,6 +621,15 @@ class Serotyper:
             gene_states = gene_states[keep_mask]
             prot_idents = prot_idents[keep_mask]
 
+        # Identify missing expected genes (absent from both inside and non-spurious outside hits, matching Kaptive 3.0)
+        found_expected_indices = np.unique(gene_hits.gene_indices[gene_hits.is_expected])
+        missing_indices = np.setdiff1d(expected_gene_indices, found_expected_indices, assume_unique=True)
+        missing_expected_genes = (
+            tuple(np.strings.decode(self._db.genes.ids[missing_indices], "utf-8").tolist())
+            if len(missing_indices) > 0
+            else ()
+        )
+
         # Normal genes that fall below the identity threshold are considered NOVEL
         below_threshold = (gene_states == GeneState.NORMAL.value) & (prot_idents < self._db.metadata.id_threshold)
         gene_states[below_threshold] = GeneState.NOVEL.value
@@ -408,7 +637,7 @@ class Serotyper:
         pident = float(np.mean(valid_pidents)) if valid_pidents.size > 0 else 0.0
 
         # Phenotype Evaluation phase -----------------------------------------------------------------------------------
-        base_phenotype = self._db.serotypes[best_locus_idx]
+        base_phenotype = self._db.serotypes[best_locus_idx].decode("utf-8")
         phenotypes = self._db.phenotypes
 
         if len(phenotypes) > 0:
@@ -480,7 +709,7 @@ class Serotyper:
             genome=genome.id,
             best_locus_idx=best_locus_idx,
             best_locus_name=best_locus_name,
-            best_locus_score=locus_scores[best_locus_idx],
+            best_locus_score=best_locus_score_val,
             best_locus_completeness=actual_locus_completeness,
             length_discrepancy=length_discrepancy,
             gene_hits=gene_hits,
@@ -495,6 +724,7 @@ class Serotyper:
             phenotype=base_phenotype,
             typeable=typeable,
             missing_expected_genes=missing_expected_genes,
+            expected_gene_count=expected_gene_count,
         )
 
     def __call__(self, genome: GenomeAssembly | str | Path) -> SerotypingResult | None:

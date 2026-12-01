@@ -208,6 +208,7 @@ class Type(Command):
             min_completeness=args.min_completeness,
             allow_below_threshold=args.below_threshold,
             partial_edge_tolerance=args.partial_edge_tolerance,
+            threads=args.threads,
         )
         for genome in self.cli.progress(args.genomes, "💉 Serotyping genomes..."):
             if result := serotyper(genome):

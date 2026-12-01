@@ -35,6 +35,12 @@ class DatabaseError(Exception):
     pass
 
 
+class StaleDatabaseError(DatabaseError):
+    r"""Exception raised when a precompiled `.pkl` database uses an outdated binary schema."""
+
+    pass
+
+
 # Data Models ----------------------------------------------------------------------------------------------------------
 @dataclass(frozen=True, slots=True)
 class DatabaseMetadata:
@@ -278,7 +284,7 @@ class Phenotypes(BatchedContainer):
                 `inactive_masks`, `priorities`, `as_suffix`) to their stored values/arrays.
         """
         return {
-            "ids": np.char.decode(self.ids, "utf-8").tolist(),
+            "ids": np.strings.decode(self.ids, "utf-8").tolist() if len(self.ids) > 0 else [],
             "locus_masks": self.locus_masks,
             "extra_masks": self.extra_masks,
             "inactive_masks": self.inactive_masks,

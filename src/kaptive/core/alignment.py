@@ -9,13 +9,14 @@ strand manipulations using [`Strand`][kaptive.core.interval.Strand].
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, NamedTuple, Self, overload
 
 import numpy as np
 import numpy.typing as npt
+from rammappy import MappingBatch
 
 from kaptive.core._numba import njit
 from kaptive.core.collections import BatchIndex, RaggedArrayContainer, RecordContainer, ScalarIndex
@@ -217,11 +218,11 @@ class Alignment(NamedTuple):
 
     Attributes:
         idx (int): Original index within the source [`Alignments`][kaptive.core.alignment.Alignments].
-        q_name (str): Query sequence name.
+        q_name (bytes): Query sequence byte identifier.
         q_length (int): Total query sequence length.
         q_start (int): Start position on the query sequence (0-based, inclusive).
         q_end (int): End position on the query sequence (0-based, exclusive).
-        t_name (str): Target sequence name.
+        t_name (bytes): Target sequence byte identifier.
         t_length (int): Total target sequence length.
         t_start (int): Start position on the target sequence (0-based, inclusive).
         t_end (int): End position on the target sequence (0-based, exclusive).
@@ -242,11 +243,11 @@ class Alignment(NamedTuple):
     """
 
     idx: int | np.integer[Any]
-    q_name: str
+    q_name: bytes
     q_length: int
     q_start: int
     q_end: int
-    t_name: str
+    t_name: bytes
     t_length: int
     t_start: int
     t_end: int
@@ -274,12 +275,12 @@ class Alignments(RecordContainer[Alignment]):
 
     Attributes:
         q_name_ids (npt.NDArray[np.int32]): Integer indices into `q_names_dict`.
-        q_names_dict (tuple[str, ...]): Unique query sequence names dictionary.
+        q_names_dict (npt.NDArray[np.bytes_]): Unique query sequence byte identifiers dictionary.
         q_lengths (npt.NDArray[np.int32]): Total query sequence lengths.
         q_starts (npt.NDArray[np.int32]): Alignment start positions on query.
         q_ends (npt.NDArray[np.int32]): Alignment end positions on query.
         t_name_ids (npt.NDArray[np.int32]): Integer indices into `t_names_dict`.
-        t_names_dict (tuple[str, ...]): Unique target sequence names dictionary.
+        t_names_dict (npt.NDArray[np.bytes_]): Unique target sequence byte identifiers dictionary.
         t_lengths (npt.NDArray[np.int32]): Total target sequence lengths.
         t_starts (npt.NDArray[np.int32]): Alignment start positions on target.
         t_ends (npt.NDArray[np.int32]): Alignment end positions on target.
@@ -299,12 +300,12 @@ class Alignments(RecordContainer[Alignment]):
     """
 
     q_name_ids: npt.NDArray[np.int32]
-    q_names_dict: tuple[str, ...]
+    q_names_dict: npt.NDArray[np.bytes_]
     q_lengths: npt.NDArray[np.int32]
     q_starts: npt.NDArray[np.int32]
     q_ends: npt.NDArray[np.int32]
     t_name_ids: npt.NDArray[np.int32]
-    t_names_dict: tuple[str, ...]
+    t_names_dict: npt.NDArray[np.bytes_]
     t_lengths: npt.NDArray[np.int32]
     t_starts: npt.NDArray[np.int32]
     t_ends: npt.NDArray[np.int32]
@@ -323,22 +324,22 @@ class Alignments(RecordContainer[Alignment]):
     md: npt.NDArray[np.object_]
 
     @property
-    def q_names(self) -> npt.NDArray[np.object_]:
-        r"""Array of query sequence names for each alignment.
+    def q_names(self) -> npt.NDArray[np.bytes_]:
+        r"""Array of query sequence byte identifiers for each alignment.
 
         Returns:
-            npt.NDArray[np.object_]: 1D object array of decoded query name strings.
+            npt.NDArray[np.bytes_]: 1D `np.bytes_` array of query identifiers.
         """
-        return np.array([self.q_names_dict[i] for i in self.q_name_ids], dtype=object)
+        return self.q_names_dict[self.q_name_ids]
 
     @property
-    def t_names(self) -> npt.NDArray[np.object_]:
-        r"""Array of target sequence names for each alignment.
+    def t_names(self) -> npt.NDArray[np.bytes_]:
+        r"""Array of target sequence byte identifiers for each alignment.
 
         Returns:
-            npt.NDArray[np.object_]: 1D object array of decoded target name strings.
+            npt.NDArray[np.bytes_]: 1D `np.bytes_` array of target identifiers.
         """
-        return np.array([self.t_names_dict[i] for i in self.t_name_ids], dtype=object)
+        return self.t_names_dict[self.t_name_ids]
 
     @property
     def q_aln_lens(self) -> npt.NDArray[np.int32]:
@@ -395,11 +396,81 @@ class Alignments(RecordContainer[Alignment]):
         return len(self.q_starts)
 
     @classmethod
-    def from_mapping_iterators(cls, queries: list[tuple[str, int]], iterators: Iterable[Any]) -> Self:
+    def from_mapping_batch(
+        cls,
+        q_names_dict: npt.NDArray[np.bytes_],
+        q_lengths_by_query: npt.NDArray[np.int32],
+        t_names_dict: npt.NDArray[np.bytes_],
+        batch: MappingBatch,
+    ) -> Self:
+        r"""Construct an Alignments batch zero-copy from a `rammappy.MappingBatch`.
+
+        Args:
+            q_names_dict (npt.NDArray[np.bytes_]): Query byte-name dictionary indexed by `batch.query_ids`.
+            q_lengths_by_query (npt.NDArray[np.int32]): Query sequence lengths indexed by `batch.query_ids`.
+            t_names_dict (npt.NDArray[np.bytes_]): Target byte-name dictionary indexed by `batch.target_ids`.
+            batch (MappingBatch): CSR/SoA mapping batch returned by `rammappy.Aligner.map_batch`.
+
+        Returns:
+            Alignments: Vectorized [`Alignments`][kaptive.core.alignment.Alignments] batch.
+        """
+        n = batch.total_mappings
+        if n == 0:
+            return cls.empty()
+
+        q_name_ids = np.asarray(batch.query_ids, dtype=np.int32)
+        t_name_ids = np.asarray(batch.target_ids, dtype=np.int32)
+        cigar_offsets = np.asarray(batch.cigar_offsets, dtype=np.int64)
+        cigar_data = np.asarray(batch.cigar_data, dtype=np.uint32)
+        cigars = Cigars(
+            data=cigar_data,
+            offsets=cigar_offsets[:-1].astype(np.int32),
+            lengths=np.diff(cigar_offsets).astype(np.int32),
+        )
+
+        first_hit = batch[int(q_name_ids[0])][0]
+        if first_hit.cs is not None:
+            cs_arr = np.array([m.cs for q in batch for m in q], dtype=object)
+        else:
+            cs_arr = np.full(n, None, dtype=object)
+
+        if first_hit.md is not None:
+            md_arr = np.array([m.md for q in batch for m in q], dtype=object)
+        else:
+            md_arr = np.full(n, None, dtype=object)
+
+        return cls(
+            q_name_ids=q_name_ids,
+            q_names_dict=q_names_dict,
+            q_lengths=q_lengths_by_query[q_name_ids],
+            q_starts=np.asarray(batch.query_starts, dtype=np.int32),
+            q_ends=np.asarray(batch.query_ends, dtype=np.int32),
+            t_name_ids=t_name_ids,
+            t_names_dict=t_names_dict,
+            t_lengths=np.asarray(batch.target_lens, dtype=np.int32),
+            t_starts=np.asarray(batch.target_starts, dtype=np.int32),
+            t_ends=np.asarray(batch.target_ends, dtype=np.int32),
+            strands=np.asarray(batch.strands, dtype=np.int8),
+            lengths=np.asarray(batch.block_lens, dtype=np.int32),
+            matches=np.asarray(batch.matches, dtype=np.int32),
+            mismatches=np.asarray(batch.edit_distances, dtype=np.int32),
+            scores=np.asarray(batch.scores, dtype=np.int32),
+            qualities=np.asarray(batch.mapqs, dtype=np.uint8),
+            cigars=cigars,
+            is_primary=np.asarray(batch.is_primary, dtype=bool),
+            is_supplementary=np.asarray(batch.is_supplementary, dtype=bool),
+            is_spliced=np.asarray(batch.is_spliced, dtype=bool),
+            divergence=np.asarray(batch.divergences, dtype=np.float64),
+            cs=cs_arr,
+            md=md_arr,
+        )
+
+    @classmethod
+    def from_mapping_iterators(cls, queries: Sequence[tuple[bytes, int]], iterators: Iterable[Any]) -> Self:
         r"""Construct an Alignments batch from mapping iterators.
 
         Args:
-            queries (list[tuple[str, int]]): List of query tuples `(query_name, query_length)`.
+            queries (Sequence[tuple[bytes, int]]): Sequence of query tuples `(query_name_bytes, query_length)`.
             iterators (Iterable[Any]): Iterable of mapping hit iterators (`rammappy.align.MappingIterator`).
 
         Returns:
@@ -409,16 +480,19 @@ class Alignments(RecordContainer[Alignment]):
         ip, isu, isp, div, cs_list, md_list = [], [], [], [], [], []
         cigar_lists = []
         qn_ids, tn_ids = [], []
-        q_names_map, t_names_map = {}, {}
-        q_names_list, t_names_list = [], []
+        q_names_map: dict[bytes, int] = {}
+        t_names_map: dict[bytes, int] = {}
+        q_names_list: list[bytes] = []
+        t_names_list: list[bytes] = []
 
-        for (q_name, q_length), it in zip(queries, iterators):
+        for (q_name_raw, q_length), it in zip(queries, iterators):
+            q_name = bytes(q_name_raw)
             if q_name not in q_names_map:
                 q_names_map[q_name] = len(q_names_list)
                 q_names_list.append(q_name)
             q_id = q_names_map[q_name]
             for h in it:
-                t_name = h.target_name.decode("ascii")
+                t_name = bytes(h.target_name)
                 if t_name not in t_names_map:
                     t_names_map[t_name] = len(t_names_list)
                     t_names_list.append(t_name)
@@ -431,7 +505,7 @@ class Alignments(RecordContainer[Alignment]):
                 tl.append(h.target_len)
                 ts.append(h.target_start)
                 te.append(h.target_end)
-                st.append(1 if "Forward" in repr(h.strand) else -1)
+                st.append(int(h.strand))
                 bl.append(h.block_len)
                 ml.append(h.matches)
                 nm.append(h.edit_distance)
@@ -453,14 +527,19 @@ class Alignments(RecordContainer[Alignment]):
         if not qn_ids:
             return cls.empty()
 
+        q_dict_arr = np.array(q_names_list, dtype=np.bytes_)
+        q_dict_arr.flags.writeable = False
+        t_dict_arr = np.array(t_names_list, dtype=np.bytes_)
+        t_dict_arr.flags.writeable = False
+
         return cls(
             q_name_ids=np.array(qn_ids, dtype=np.int32),
-            q_names_dict=tuple(q_names_list),
+            q_names_dict=q_dict_arr,
             q_lengths=np.array(ql, dtype=np.int32),
             q_starts=np.array(qs, dtype=np.int32),
             q_ends=np.array(qe, dtype=np.int32),
             t_name_ids=np.array(tn_ids, dtype=np.int32),
-            t_names_dict=tuple(t_names_list),
+            t_names_dict=t_dict_arr,
             t_lengths=np.array(tl, dtype=np.int32),
             t_starts=np.array(ts, dtype=np.int32),
             t_ends=np.array(te, dtype=np.int32),
@@ -496,16 +575,17 @@ class Alignments(RecordContainer[Alignment]):
         if not batches_list:
             raise ValueError("Cannot concatenate an empty iterable of batches")
 
-        q_names_map: dict[str, int] = {}
-        q_names_list: list[str] = []
-        t_names_map: dict[str, int] = {}
-        t_names_list: list[str] = []
+        q_names_map: dict[bytes, int] = {}
+        q_names_list: list[bytes] = []
+        t_names_map: dict[bytes, int] = {}
+        t_names_list: list[bytes] = []
         new_q_ids: list[npt.NDArray[np.int32]] = []
         new_t_ids: list[npt.NDArray[np.int32]] = []
 
         for b in batches_list:
             q_remap = np.empty(len(b.q_names_dict), dtype=np.int32)
-            for i, name in enumerate(b.q_names_dict):
+            for i, raw_name in enumerate(b.q_names_dict.tolist()):
+                name = bytes(raw_name)
                 if name not in q_names_map:
                     q_names_map[name] = len(q_names_list)
                     q_names_list.append(name)
@@ -513,21 +593,27 @@ class Alignments(RecordContainer[Alignment]):
             new_q_ids.append(q_remap[b.q_name_ids])
 
             t_remap = np.empty(len(b.t_names_dict), dtype=np.int32)
-            for i, name in enumerate(b.t_names_dict):
+            for i, raw_name in enumerate(b.t_names_dict.tolist()):
+                name = bytes(raw_name)
                 if name not in t_names_map:
                     t_names_map[name] = len(t_names_list)
                     t_names_list.append(name)
                 t_remap[i] = t_names_map[name]
             new_t_ids.append(t_remap[b.t_name_ids])
 
+        q_dict_arr = np.array(q_names_list, dtype=np.bytes_) if q_names_list else np.empty(0, dtype="S1")
+        q_dict_arr.flags.writeable = False
+        t_dict_arr = np.array(t_names_list, dtype=np.bytes_) if t_names_list else np.empty(0, dtype="S1")
+        t_dict_arr.flags.writeable = False
+
         return cls(
             q_name_ids=np.concatenate(new_q_ids),
-            q_names_dict=tuple(q_names_list),
+            q_names_dict=q_dict_arr,
             q_lengths=np.concatenate([b.q_lengths for b in batches_list]),
             q_starts=np.concatenate([b.q_starts for b in batches_list]),
             q_ends=np.concatenate([b.q_ends for b in batches_list]),
             t_name_ids=np.concatenate(new_t_ids),
-            t_names_dict=tuple(t_names_list),
+            t_names_dict=t_dict_arr,
             t_lengths=np.concatenate([b.t_lengths for b in batches_list]),
             t_starts=np.concatenate([b.t_starts for b in batches_list]),
             t_ends=np.concatenate([b.t_ends for b in batches_list]),
@@ -742,14 +828,16 @@ class Alignments(RecordContainer[Alignment]):
         Returns:
             Alignments: Empty [`Alignments`][kaptive.core.alignment.Alignments] batch.
         """
+        empty_names = np.empty(0, dtype="S1")
+        empty_names.flags.writeable = False
         return cls(
             q_name_ids=np.empty(0, dtype=np.int32),
-            q_names_dict=(),
+            q_names_dict=empty_names,
             q_lengths=np.empty(0, dtype=np.int32),
             q_starts=np.empty(0, dtype=np.int32),
             q_ends=np.empty(0, dtype=np.int32),
             t_name_ids=np.empty(0, dtype=np.int32),
-            t_names_dict=(),
+            t_names_dict=empty_names,
             t_lengths=np.empty(0, dtype=np.int32),
             t_starts=np.empty(0, dtype=np.int32),
             t_ends=np.empty(0, dtype=np.int32),
@@ -790,30 +878,28 @@ class Alignments(RecordContainer[Alignment]):
         )
 
     def is_partial_left(self, edge_tolerance: int = 0) -> npt.NDArray[np.bool_]:
-        r"""Identify alignments that hang over the left edge of the target contig.
+        r"""Identify alignments whose projected query span hangs over the left contig edge.
 
         Args:
-            edge_tolerance (int): Allowed distance from edge in base pairs. Defaults to 0.
+            edge_tolerance (int): Allowed distance tolerance in base pairs from edge. Defaults to 0.
 
         Returns:
             npt.NDArray[np.bool_]: Boolean mask of partial left alignments.
         """
-        return (self.t_starts <= edge_tolerance) & np.where(
-            self.strands == 1, self.q_starts > 0, self.q_ends < self.q_lengths
-        )
+        unaligned_left = np.where(self.strands == 1, self.q_starts, self.q_lengths - self.q_ends)
+        return (unaligned_left > 0) & ((self.t_starts - unaligned_left) <= edge_tolerance)
 
     def is_partial_right(self, edge_tolerance: int = 0) -> npt.NDArray[np.bool_]:
-        r"""Identify alignments that hang over the right edge of the target contig.
+        r"""Identify alignments whose projected query span hangs over the right contig edge.
 
         Args:
-            edge_tolerance (int): Allowed distance from edge in base pairs. Defaults to 0.
+            edge_tolerance (int): Allowed distance tolerance in base pairs from edge. Defaults to 0.
 
         Returns:
             npt.NDArray[np.bool_]: Boolean mask of partial right alignments.
         """
-        return (self.t_ends >= self.t_lengths - edge_tolerance) & np.where(
-            self.strands == 1, self.q_ends < self.q_lengths, self.q_starts > 0
-        )
+        unaligned_right = np.where(self.strands == 1, self.q_lengths - self.q_ends, self.q_starts)
+        return (unaligned_right > 0) & ((self.t_ends + unaligned_right) >= (self.t_lengths - edge_tolerance))
 
     def is_partial(self, edge_tolerance: int = 0) -> npt.NDArray[np.bool_]:
         r"""Identify alignments that hang over either edge of the target contig.
@@ -840,33 +926,40 @@ class Alignments(RecordContainer[Alignment]):
         if not records_list:
             return cls.empty()
 
-        q_names_map: dict[str, int] = {}
-        q_names_list: list[str] = []
+        q_names_map: dict[bytes, int] = {}
+        q_names_list: list[bytes] = []
         qn_ids: list[int] = []
 
-        t_names_map: dict[str, int] = {}
-        t_names_list: list[str] = []
+        t_names_map: dict[bytes, int] = {}
+        t_names_list: list[bytes] = []
         tn_ids: list[int] = []
 
         for r in records_list:
-            if r.q_name not in q_names_map:
-                q_names_map[r.q_name] = len(q_names_list)
-                q_names_list.append(r.q_name)
-            qn_ids.append(q_names_map[r.q_name])
+            q_name = bytes(r.q_name)
+            if q_name not in q_names_map:
+                q_names_map[q_name] = len(q_names_list)
+                q_names_list.append(q_name)
+            qn_ids.append(q_names_map[q_name])
 
-            if r.t_name not in t_names_map:
-                t_names_map[r.t_name] = len(t_names_list)
-                t_names_list.append(r.t_name)
-            tn_ids.append(t_names_map[r.t_name])
+            t_name = bytes(r.t_name)
+            if t_name not in t_names_map:
+                t_names_map[t_name] = len(t_names_list)
+                t_names_list.append(t_name)
+            tn_ids.append(t_names_map[t_name])
+
+        q_dict_arr = np.array(q_names_list, dtype=np.bytes_)
+        q_dict_arr.flags.writeable = False
+        t_dict_arr = np.array(t_names_list, dtype=np.bytes_)
+        t_dict_arr.flags.writeable = False
 
         return cls(
             q_name_ids=np.array(qn_ids, dtype=np.int32),
-            q_names_dict=tuple(q_names_list),
+            q_names_dict=q_dict_arr,
             q_lengths=np.array([r.q_length for r in records_list], dtype=np.int32),
             q_starts=np.array([r.q_start for r in records_list], dtype=np.int32),
             q_ends=np.array([r.q_end for r in records_list], dtype=np.int32),
             t_name_ids=np.array(tn_ids, dtype=np.int32),
-            t_names_dict=tuple(t_names_list),
+            t_names_dict=t_dict_arr,
             t_lengths=np.array([r.t_length for r in records_list], dtype=np.int32),
             t_starts=np.array([r.t_start for r in records_list], dtype=np.int32),
             t_ends=np.array([r.t_end for r in records_list], dtype=np.int32),

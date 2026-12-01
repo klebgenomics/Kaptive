@@ -243,12 +243,11 @@ class Cli:
         self.verbose = getattr(parsed_args, "verbose", False)
 
         if hasattr(parsed_args, "func"):
-            from kaptive.client import KaptiveWebClientError
             from kaptive.db import DatabaseError
 
             try:
                 parsed_args.func(parsed_args)
-            except (DatabaseError, KaptiveWebClientError) as e:
+            except DatabaseError as e:
                 print(f"❌ {e}", file=sys.stderr)
                 sys.exit(1)
         else:

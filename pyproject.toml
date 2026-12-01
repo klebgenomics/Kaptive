@@ -3,7 +3,7 @@ name = "kaptive"
 authors = [{ name = "Tom Stanton", email = "tomdstanton@gmail.com" }]
 description = "The tool for _in silico_ serotyping"
 readme = { file = "README.md", content-type = "text/markdown" }
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dynamic = ["version"]
 keywords = ["bioinformatics", "genomics", "serotyping", "microbiology"]
 license = { file = "LICENSE" }
@@ -16,7 +16,6 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
@@ -27,9 +26,12 @@ classifiers = [
 dependencies = [
     "numpy>=2.4",
     "numba>=0.62",
-    "rammappy>=0.1.3",
+    "rammappy>=0.2.0",
     "gb-io>=0.4",
 ]
+
+[tool.uv.sources]
+rammappy = { path = "../rammappy", editable = true }
 
 [project.optional-dependencies]
 plot = ["plotly"]
@@ -96,11 +98,12 @@ line-length = 120
 src = ["src"]
 include = ["src/**/*.py", "src/**/*.pyi"]
 exclude = ["src/kaptive/_version.py"]
-target-version = "py311"
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "D"]
 extend-select = ["ANN", "PYI"]
+ignore = ["UP040", "UP047"]
 preview = true
 
 [tool.ruff.lint.pydocstyle]
@@ -111,7 +114,7 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.ty.environment]
-python-version = "3.11"
+python-version = "3.12"
 
 [tool.ty.src]
 include = ["src"]

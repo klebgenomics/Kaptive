@@ -121,20 +121,28 @@ class SequenceGenerator:
         self,
         lengths: int | Sequence[int] | npt.NDArray[np.integer],
         *,
-        ids: Sequence[str] | None = None,
-        prefix: str = "ctg",
+        ids: Sequence[str | bytes] | npt.NDArray[np.bytes_] | None = None,
+        prefix: str | bytes = b"ctg",
     ) -> Sequences:
         r"""Generate a GC-weighted random nucleotide `Sequences` SoA batch."""
         len_arr = self._normalize_lengths(lengths)
         if len(len_arr) == 0:
             return Sequences.empty()
-        id_tuple = tuple(ids) if ids is not None else tuple(f"{prefix}_{i}" for i in range(len(len_arr)))
-        if len(id_tuple) != len(len_arr):
-            raise ValueError(f"ids length ({len(id_tuple)}) must match lengths ({len(len_arr)})")
+        if ids is None:
+            pref_b = prefix.encode("utf-8") if isinstance(prefix, str) else prefix
+            id_arr = np.strings.add(pref_b, np.strings.mod(b"_%d", np.arange(len(len_arr), dtype=np.int32)))
+        elif isinstance(ids, np.ndarray) and ids.dtype.kind == "S":
+            id_arr = ids.copy()
+        else:
+            encoded = [i.encode("utf-8") if isinstance(i, str) else bytes(i) for i in ids]
+            id_arr = np.array(encoded, dtype=np.bytes_)
+        if len(id_arr) != len(len_arr):
+            raise ValueError(f"ids length ({len(id_arr)}) must match lengths ({len(len_arr)})")
+        id_arr.flags.writeable = False
         offsets = self.compute_offsets(len_arr)
         seqs = self._generate_dna_kernel(offsets, len_arr, float(self.gc), int(self.seed))
         seqs.flags.writeable = False
-        return Sequences(ids=id_tuple, seqs=seqs, offsets=offsets, lengths=len_arr)
+        return Sequences(ids=id_arr, seqs=seqs, offsets=offsets, lengths=len_arr)
 
 
 @dataclass(frozen=True, slots=True)
@@ -220,7 +228,7 @@ class LocusInjector:
     def inject(
         self,
         db: Database,
-        locus: int | str | None = None,
+        locus: int | str | bytes | None = None,
         *,
         strand: int | None = None,
         genome_id: str | None = None,
@@ -230,8 +238,12 @@ class LocusInjector:
         if locus is None:
             valid = self.valid_locus_indices(db)
             locus_idx = int(rng.choice(valid))
-        elif isinstance(locus, str):
-            locus_idx = db.loci.ids.index(locus)
+        elif isinstance(locus, (str, bytes)):
+            locus_bytes = locus.encode("utf-8") if isinstance(locus, str) else locus
+            matches = np.flatnonzero(db.loci.ids == locus_bytes)
+            if matches.size == 0:
+                raise ValueError(f"Unknown locus {locus!r} in database {db.metadata.keyword!r}")
+            locus_idx = int(matches[0])
         else:
             locus_idx = int(locus)
 
@@ -239,12 +251,12 @@ class LocusInjector:
         chosen_gc = float(rng.uniform(self.gc_min, self.gc_max)) if self.gc is None else float(self.gc)
 
         locus_rec = db.loci[locus_idx]
-        locus_bytes = (
-            locus_rec.seq.translate(BacterialTranslationTable._COMP)[::-1]
+        locus_seq = (
+            BacterialTranslationTable._COMP_MAP[locus_rec.seq[::-1]]
             if chosen_strand < 0
             else locus_rec.seq
         )
-        locus_len = len(locus_bytes)
+        locus_len = len(locus_seq)
         bg_total = max(2 * self.min_flank, self.genome_size - locus_len)
         if bg_total == 2 * self.min_flank:
             left_len = self.min_flank
@@ -254,24 +266,27 @@ class LocusInjector:
 
         contig_lengths = (left_len, right_len, *self.plasmid_lengths)
         bg_gen = SequenceGenerator(gc=chosen_gc, seed=int(rng.integers(1, 2**31 - 1)))
-        bg_batch = bg_gen.generate(contig_lengths, prefix="bg")
+        bg_batch = bg_gen.generate(contig_lengths, prefix=b"bg")
 
+        chr_seq = np.concatenate((bg_batch[0].seq, locus_seq, bg_batch[1].seq))
+        chr_seq.flags.writeable = False
         records: list[SeqRecord] = [
-            SeqRecord(id="chr_0", seq=bg_batch[0].seq + locus_bytes + bg_batch[1].seq),
+            SeqRecord(id=b"chr_0", seq=chr_seq),
         ]
         for i, pl_len in enumerate(self.plasmid_lengths):
             if pl_len > 0:
-                records.append(SeqRecord(id=f"plasmid_{i}", seq=bg_batch[2 + i].seq))
+                records.append(SeqRecord(id=f"plasmid_{i}".encode("ascii"), seq=bg_batch[2 + i].seq))
 
-        asm_id = genome_id or f"sim_{db.metadata.keyword}_{locus_rec.id}"
+        locus_name = locus_rec.id.decode("utf-8")
+        asm_id = genome_id or f"sim_{db.metadata.keyword}_{locus_name}"
         assembly = GenomeAssembly(id=asm_id, contigs=Sequences.from_records(records))
         return InjectedGenome(
             assembly=assembly,
             database_keyword=db.metadata.keyword,
             locus_idx=locus_idx,
-            locus_name=locus_rec.id,
+            locus_name=locus_name,
             strand=chosen_strand,
-            expected_phenotype=db.serotypes[locus_idx],
+            expected_phenotype=db.serotypes[locus_idx].decode("utf-8"),
             contig_idx=0,
             locus_start=left_len,
             locus_end=left_len + locus_len,
@@ -466,7 +481,7 @@ class SequenceShredder:
         parent_indices: list[int] = []
         starts: list[int] = []
         ends: list[int] = []
-        new_ids: list[str] = []
+        frag_nums: list[int] = []
 
         for seq_idx in range(len(seqs)):
             seq_len = int(seqs.lengths[seq_idx])
@@ -502,7 +517,7 @@ class SequenceShredder:
                     parent_indices.append(seq_idx)
                     starts.append(s)
                     ends.append(e)
-                    new_ids.append(f"{seqs.ids[seq_idx]}_frag{frag_num}")
+                    frag_nums.append(frag_num)
                     frag_num += 1
 
         if not parent_indices:
@@ -511,13 +526,18 @@ class SequenceShredder:
         n_out = len(parent_indices)
         flip_mask = rng.random(n_out) < self.flip_strand_prob
         strands = np.where(flip_mask, -1, 1).astype(np.int8)
+        parent_arr = np.array(parent_indices, dtype=np.int32)
+        new_ids = np.strings.add(
+            seqs.ids[parent_arr],
+            np.strings.mod(b"_frag%d", np.array(frag_nums, dtype=np.int32)),
+        )
 
         shredded = seqs.extract(
-            np.array(parent_indices, dtype=np.int32),
+            parent_arr,
             np.array(starts, dtype=np.int32),
             np.array(ends, dtype=np.int32),
             strands,
-            new_ids=tuple(new_ids),
+            new_ids=new_ids,
         )
         return self._mutate_batch(shredded, int(rng.integers(1, 2**31 - 1)))
 
@@ -583,8 +603,7 @@ class SequenceShredder:
 
         rng = np.random.default_rng(self.seed)
         contigs = injected.assembly.contigs
-        chr_bytes = contigs[injected.contig_idx].seq
-        chr_len = len(chr_bytes)
+        chr_seq = contigs[injected.contig_idx].seq
         loc_s = injected.locus_start
         loc_e = injected.locus_end
 
@@ -611,11 +630,11 @@ class SequenceShredder:
                 del_start = max(loc_s, loc_e - del_len)
 
         # 2. Apply controlled SNP/indel divergence specifically inside the surviving locus region
-        surviving_locus = chr_bytes[loc_s:del_start]
+        surviving_locus = chr_seq[loc_s:del_start]
         if len(surviving_locus) > 0 and (self.snp_rate > 0.0 or self.indel_rate > 0.0):
-            locus_batch = Sequences.from_records([SeqRecord(id="locus", seq=surviving_locus)])
+            locus_batch = Sequences.from_records([SeqRecord(id=b"locus", seq=surviving_locus)])
             mut_locus = self._mutate_batch(locus_batch, int(rng.integers(1, 2**31 - 1)))
-            surviving_locus = mut_locus[0].seq if len(mut_locus) > 0 else b""
+            surviving_locus = mut_locus[0].seq if len(mut_locus) > 0 else np.empty(0, dtype=np.uint8)
             g_starts = None
             g_ends = None
 
@@ -625,7 +644,9 @@ class SequenceShredder:
         arm_records: list[SeqRecord] = []
         arm_cuts: list[list[int]] = []
 
-        left_arm = chr_bytes[:loc_s] + surviving_locus + (chr_bytes[loc_e:] if del_start == loc_e else b"")
+        tail_seq = chr_seq[loc_e:] if del_start == loc_e else np.empty(0, dtype=np.uint8)
+        left_arm = np.concatenate((chr_seq[:loc_s], surviving_locus, tail_seq))
+        left_arm.flags.writeable = False
         left_cuts = self._sample_span_cuts(0, max(0, loc_s - 500), draft_contig_len, rng)
 
         if locus_cuts > 0 and len(surviving_locus) > locus_cuts + 1:
@@ -645,15 +666,15 @@ class SequenceShredder:
             right_offset = surv_end + 500
             if right_offset < len(left_arm):
                 left_cuts.extend(self._sample_span_cuts(right_offset, len(left_arm), draft_contig_len, rng))
-            arm_records.append(SeqRecord(id="chr_0", seq=left_arm))
+            arm_records.append(SeqRecord(id=b"chr_0", seq=left_arm))
             arm_cuts.append(sorted(set(left_cuts)))
         else:
             if len(left_arm) > 0:
-                arm_records.append(SeqRecord(id="chr_0a", seq=left_arm))
+                arm_records.append(SeqRecord(id=b"chr_0a", seq=left_arm))
                 arm_cuts.append(sorted(set(left_cuts)))
-            right_arm = chr_bytes[loc_e:]
+            right_arm = chr_seq[loc_e:]
             if len(right_arm) > 0:
-                arm_records.append(SeqRecord(id="chr_0b", seq=right_arm))
+                arm_records.append(SeqRecord(id=b"chr_0b", seq=right_arm))
                 arm_cuts.append(self._sample_span_cuts(500, len(right_arm), draft_contig_len, rng))
 
         for idx in range(len(contigs)):
@@ -691,6 +712,7 @@ class MaskedSerotyper(Serotyper):
         scoring_metric: str = "scores",
         min_gene_coverage: float = 0.20,
         partial_edge_tolerance: int = 5,
+        threads: int = 1,
     ) -> None:
         super().__init__(
             db=db,
@@ -701,8 +723,10 @@ class MaskedSerotyper(Serotyper):
             scoring_metric=scoring_metric,
             min_gene_coverage=min_gene_coverage,
             partial_edge_tolerance=partial_edge_tolerance,
+            threads=threads,
         )
-        self._locus_name_to_idx: dict[str, int] = {name: i for i, name in enumerate(self._db.loci.ids)}
+        loci_names = np.strings.decode(self._db.loci.ids, "utf-8").tolist()
+        self._locus_name_to_idx: dict[str, int] = {name: i for i, name in enumerate(loci_names)}
 
     @classmethod
     def ensure(cls, serotyper: Serotyper) -> MaskedSerotyper:
@@ -718,12 +742,23 @@ class MaskedSerotyper(Serotyper):
         inst.scoring_metric = serotyper.scoring_metric
         inst.min_gene_coverage = serotyper.min_gene_coverage
         inst.partial_edge_tolerance = serotyper.partial_edge_tolerance
+        inst.threads = serotyper.threads
         inst._protein_aligner = serotyper._protein_aligner
         inst._extra_locus_mask = serotyper._extra_locus_mask
         inst._expected_genes_per_locus = serotyper._expected_genes_per_locus
-        inst._gene_seqs = serotyper._gene_seqs
-        inst._gene_meta = serotyper._gene_meta
-        inst._locus_name_to_idx = {name: i for i, name in enumerate(serotyper._db.loci.ids)}
+        inst._ref_prot_lengths = serotyper._ref_prot_lengths
+        inst._k = serotyper._k
+        inst._w = serotyper._w
+        inst._min_cnt = serotyper._min_cnt
+        inst._min_chain_score = serotyper._min_chain_score
+        inst._map_options = serotyper._map_options
+        inst._uniq_gene_seqs = serotyper._uniq_gene_seqs
+        inst._uniq_gene_lengths = serotyper._uniq_gene_lengths
+        inst._uniq_names_placeholder = serotyper._uniq_names_placeholder
+        inst._uniq_offsets = serotyper._uniq_offsets
+        inst._uniq_flat_gene_ids = serotyper._uniq_flat_gene_ids
+        loci_names = np.strings.decode(serotyper._db.loci.ids, "utf-8").tolist()
+        inst._locus_name_to_idx = {name: i for i, name in enumerate(loci_names)}
         return inst
 
     def resolve_exclude_mask(self, exclude_loci: LocusFilter | None) -> npt.NDArray[np.bool_]:
@@ -775,7 +810,7 @@ class MaskedSerotyper(Serotyper):
             return None
 
         if len(gene_alns) > 0:
-            raw_q_indices = gene_alns.q_names.astype(np.int32)
+            raw_q_indices = gene_alns.q_name_ids
             keep_alns = (~exclude_mask[self._db.gene_locus_indices[raw_q_indices]]) | self._db.extra_genes[
                 raw_q_indices
             ]
@@ -958,7 +993,9 @@ class Stage1DegradationValidator:
             )
 
         md = report.moderate_dropout_result
-        assert md.best_locus_name == loc, f"{ctx} Dropout({self.moderate_dropout:.0%}) mismatch: got {md.best_locus_name!r}"
+        assert md.best_locus_name == loc, (
+            f"{ctx} Dropout({self.moderate_dropout:.0%}) mismatch: got {md.best_locus_name!r}"
+        )
         assert md.typeable is True, f"{ctx} Dropout({self.moderate_dropout:.0%}) untypeable"
         assert 0.5 <= md.best_locus_completeness < 1.0, (
             f"{ctx} Dropout({self.moderate_dropout:.0%}) completeness={md.best_locus_completeness:.2%} "
