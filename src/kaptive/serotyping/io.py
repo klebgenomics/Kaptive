@@ -262,12 +262,12 @@ class KaptiveRow(ReportRow):
         n_unexp_out = len(np.unique(result.gene_hits.gene_indices[out_loc & unexp]))
 
         return cls(
-            Kaptive_version=result.kaptive_version.encode(),
-            Database_name=result.database_name.encode(),
-            Database_version=result.database_version.encode(),
-            Assembly=result.genome.encode(),
-            Best_match_locus=result.best_locus_name.encode(),
-            Best_match_type=result.phenotype.encode(),
+            Kaptive_version=result.kaptive_version,
+            Database_name=result.database_name,
+            Database_version=result.database_version,
+            Assembly=result.genome,
+            Best_match_locus=result.best_locus_name,
+            Best_match_type=result.phenotype,
             Match_confidence=b"Typeable" if result.typeable else b"Untypeable",
             Problems=result.problems.to_symbols(),
             Identity=b"%.2f%%" % result.percent_identity,
@@ -277,7 +277,9 @@ class KaptiveRow(ReportRow):
             else b"%d" % int(result.length_discrepancy),
             Expected_genes_in_locus=exp_in_str,
             Expected_genes_in_locus_details=_format_genes(mask_exp_in),
-            Missing_expected_genes=b";".join(g.encode("utf-8") for g in result.missing_expected_genes),
+            Missing_expected_genes=(
+                b";".join(result.missing_expected_genes.tolist()) if len(result.missing_expected_genes) > 0 else b""
+            ),
             Other_genes_in_locus=b"%d" % n_unexp_in,
             Other_genes_in_locus_details=_format_genes(in_loc & unexp),
             Expected_genes_outside_locus=exp_out_str,
@@ -356,20 +358,20 @@ class Pha4geRow(ReportRow):
             if SerotypingProblem.UNEXPECTED_GENES in result.problems:
                 detail_parts.append(b"unexpected gene/s in locus")
             details = b"Best locus match: %b. Problems: %b" % (
-                result.best_locus_name.encode(),
+                result.best_locus_name,
                 b", ".join(detail_parts),
             )
         else:
-            details = b"Best locus match: %b." % result.best_locus_name.encode()
+            details = b"Best locus match: %b." % result.best_locus_name
 
         return cls(
-            sample=result.genome.encode(),
-            genotyping_schema_taxon=b"%s [NCBITaxon:%d]" % (result.database_organism.encode(), result.database_taxon),
-            genotyping_database_name=result.database_name.encode(),
-            genotyping_database_version=result.database_version.encode(),
-            genotyping_software_version=result.kaptive_version.encode(),
-            genotype=result.best_locus_name.encode(),
+            sample=result.genome,
+            genotyping_schema_taxon=b"%b [NCBITaxon:%d]" % (result.database_organism, result.database_taxon),
+            genotyping_database_name=result.database_name,
+            genotyping_database_version=result.database_version,
+            genotyping_software_version=result.kaptive_version,
+            genotype=result.best_locus_name,
             genotype_confidence_value=b"Typeable" if result.typeable else b"Untypeable",
-            genotype_predicted_phenotype=result.phenotype.encode(),
+            genotype_predicted_phenotype=result.phenotype,
             genotyping_details=details,
         )

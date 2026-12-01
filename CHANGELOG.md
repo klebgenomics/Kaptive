@@ -17,7 +17,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **3-Stage Database Validation & Property Testing Suite:** Added `Stage1DegradationValidator` (5 Mbp chromosome GC, fragmentation, dropout, and divergence ladders), `LocusCrossValidator` (single-pass positive self-typing and Leave-One-Locus-Out cross-validation with `[lolo_allowlist]`), `CuratedTestLoader` / `NcbiGenomeCache` for decentralized `test.tsv` regression suites, and Hypothesis property tests.
 
 ### Changed
-- **Zero-Copy Binary SoA Sequences & Vectorized Byte Formatting:** Refactored `SeqRecord` (`id: bytes`, `seq: uint8`), `Sequences`, `Alignments`, `Database`, `GeneHits`, and `KaptiveRow` to store identifiers and sequences as read-only `np.bytes_` and `np.uint8` arrays, using C-level `np.strings` ufuncs and zero-copy `rammappy` (`>=0.2.0` / `0.3.0`) `MappingBatch` views.
+- **Zero-Copy Binary SoA Models & Vectorized Byte Formatting:** Refactored `SeqRecord`, `Sequences` (with zero-copy contiguous slicing), `Cigars` (zero-copy slicing and C-level array gathering), `Alignments` (optional `cs`/`md` `np.bytes_ | None`), `GenomeAssembly` (`id: bytes` and lazy `id_map`), `Database`, `GeneHits`, `SerotypingResult`, `LocusData`, `LocusComparisons`, and `KaptiveRow`/`Pha4geRow` to pure `bytes`, `np.bytes_`, and `np.uint8` buffers with zero `dtype=object` arrays or UTF-8 decode/encode round-trips.
 - **Length-Normalized DP Stage-1 Gene Scoring:** Updated Stage-1 candidate locus scoring to sum length-normalized dynamic programming scores (`max(0, score) / q_length`) weighted by `completeness^3` when `scoring_metric == "scores"`, preventing divergent cross-locus homologs or single long core genes from skewing candidate shortlisting.
 
 ### Fixed

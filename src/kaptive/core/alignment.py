@@ -133,7 +133,18 @@ class Cigars(RaggedArrayContainer[npt.NDArray[np.uint32]]):
             return self.data[offset_val : offset_val + length_val]
 
         if isinstance(item, slice):
-            indices = np.arange(len(self))[item]
+            start, stop, step = item.indices(len(self))
+            if step == 1:
+                if stop <= start:
+                    return self.empty()
+                c_start = int(self.offsets[start])
+                c_end = int(self.offsets[stop - 1] + self.lengths[stop - 1])
+                return Cigars(
+                    self.data[c_start:c_end],
+                    self.offsets[start:stop] - c_start,
+                    self.lengths[start:stop],
+                )
+            indices = np.arange(start, stop, step, dtype=np.int32)
         else:
             item_arr = np.asarray(item)
             indices = np.nonzero(item_arr)[0] if item_arr.dtype.kind == "b" else item_arr
@@ -146,8 +157,14 @@ class Cigars(RaggedArrayContainer[npt.NDArray[np.uint32]]):
         if len(new_lengths) > 1:
             np.cumsum(new_lengths[:-1], out=new_offsets[1:])
 
-        extracted = np.concatenate([self.data[self.offsets[i] : self.offsets[i] + self.lengths[i]] for i in indices])
-        return Cigars(extracted, new_offsets, new_lengths)
+        total_ops = int(np.sum(new_lengths))
+        if total_ops == 0:
+            return Cigars(np.empty(0, dtype=np.uint32), new_offsets, new_lengths)
+
+        gather_idx = np.repeat(self.offsets[indices], new_lengths) + (
+            np.arange(total_ops, dtype=np.int32) - np.repeat(new_offsets, new_lengths)
+        )
+        return Cigars(self.data[gather_idx], new_offsets, new_lengths)
 
     @classmethod
     def empty(cls) -> Self:
@@ -295,8 +312,8 @@ class Alignments(RecordContainer[Alignment]):
         is_supplementary (npt.NDArray[np.bool_]): Boolean mask of supplementary alignments.
         is_spliced (npt.NDArray[np.bool_]): Boolean mask of spliced alignments.
         divergence (npt.NDArray[np.float64]): Sequence divergence estimates.
-        cs (npt.NDArray[np.object_]): Array of cs tags.
-        md (npt.NDArray[np.object_]): Array of MD tags.
+        cs (npt.NDArray[np.bytes_] | None): Optional 1D byte string array of cs tags.
+        md (npt.NDArray[np.bytes_] | None): Optional 1D byte string array of MD tags.
     """
 
     q_name_ids: npt.NDArray[np.int32]
@@ -320,8 +337,8 @@ class Alignments(RecordContainer[Alignment]):
     is_supplementary: npt.NDArray[np.bool_]
     is_spliced: npt.NDArray[np.bool_]
     divergence: npt.NDArray[np.float64]
-    cs: npt.NDArray[np.object_]
-    md: npt.NDArray[np.object_]
+    cs: npt.NDArray[np.bytes_] | None = None
+    md: npt.NDArray[np.bytes_] | None = None
 
     @property
     def q_names(self) -> npt.NDArray[np.bytes_]:
@@ -429,15 +446,12 @@ class Alignments(RecordContainer[Alignment]):
         )
 
         first_hit = batch[int(q_name_ids[0])][0]
-        if first_hit.cs is not None:
-            cs_arr = np.array([m.cs for q in batch for m in q], dtype=object)
-        else:
-            cs_arr = np.full(n, None, dtype=object)
-
-        if first_hit.md is not None:
-            md_arr = np.array([m.md for q in batch for m in q], dtype=object)
-        else:
-            md_arr = np.full(n, None, dtype=object)
+        cs_arr: npt.NDArray[np.bytes_] | None = (
+            np.array([m.cs or b"" for q in batch for m in q], dtype=np.bytes_) if first_hit.cs is not None else None
+        )
+        md_arr: npt.NDArray[np.bytes_] | None = (
+            np.array([m.md or b"" for q in batch for m in q], dtype=np.bytes_) if first_hit.md is not None else None
+        )
 
         return cls(
             q_name_ids=q_name_ids,
@@ -554,8 +568,8 @@ class Alignments(RecordContainer[Alignment]):
             is_supplementary=np.array(isu, dtype=bool),
             is_spliced=np.array(isp, dtype=bool),
             divergence=np.array(div, dtype=np.float64),
-            cs=np.array(cs_list, dtype=object),
-            md=np.array(md_list, dtype=object),
+            cs=np.array([x or b"" for x in cs_list], dtype=np.bytes_) if any(x is not None for x in cs_list) else None,
+            md=np.array([x or b"" for x in md_list], dtype=np.bytes_) if any(x is not None for x in md_list) else None,
         )
 
     @classmethod
@@ -628,8 +642,16 @@ class Alignments(RecordContainer[Alignment]):
             is_supplementary=np.concatenate([b.is_supplementary for b in batches_list]),
             is_spliced=np.concatenate([b.is_spliced for b in batches_list]),
             divergence=np.concatenate([b.divergence for b in batches_list]),
-            cs=np.concatenate([b.cs for b in batches_list]),
-            md=np.concatenate([b.md for b in batches_list]),
+            cs=(
+                np.concatenate([b.cs if b.cs is not None else np.zeros(len(b), dtype="S1") for b in batches_list])
+                if any(b.cs is not None for b in batches_list)
+                else None
+            ),
+            md=(
+                np.concatenate([b.md if b.md is not None else np.zeros(len(b), dtype="S1") for b in batches_list])
+                if any(b.md is not None for b in batches_list)
+                else None
+            ),
         )
 
     @overload
@@ -677,8 +699,8 @@ class Alignments(RecordContainer[Alignment]):
                 is_supplementary=self.is_supplementary[item],
                 is_spliced=self.is_spliced[item],
                 divergence=self.divergence[item],
-                cs=self.cs[item],
-                md=self.md[item],
+                cs=bytes(self.cs[item]) if self.cs is not None else None,
+                md=bytes(self.md[item]) if self.md is not None else None,
             )
 
         return Alignments(
@@ -703,8 +725,8 @@ class Alignments(RecordContainer[Alignment]):
             is_supplementary=self.is_supplementary[item],
             is_spliced=self.is_spliced[item],
             divergence=self.divergence[item],
-            cs=self.cs[item],
-            md=self.md[item],
+            cs=self.cs[item] if self.cs is not None else None,
+            md=self.md[item] if self.md is not None else None,
         )
 
     def best(self, by_query: bool = True) -> Alignments:
@@ -852,8 +874,8 @@ class Alignments(RecordContainer[Alignment]):
             is_supplementary=np.empty(0, dtype=bool),
             is_spliced=np.empty(0, dtype=bool),
             divergence=np.empty(0, dtype=np.float64),
-            cs=np.empty(0, dtype=object),
-            md=np.empty(0, dtype=object),
+            cs=None,
+            md=None,
         )
 
     def to_intervals(self, by_query: bool = False) -> Intervals:
@@ -974,8 +996,16 @@ class Alignments(RecordContainer[Alignment]):
             is_supplementary=np.array([r.is_supplementary for r in records_list], dtype=bool),
             is_spliced=np.array([r.is_spliced for r in records_list], dtype=bool),
             divergence=np.array([r.divergence for r in records_list], dtype=np.float64),
-            cs=np.array([r.cs for r in records_list], dtype=object),
-            md=np.array([r.md for r in records_list], dtype=object),
+            cs=(
+                np.array([r.cs or b"" for r in records_list], dtype=np.bytes_)
+                if any(r.cs is not None for r in records_list)
+                else None
+            ),
+            md=(
+                np.array([r.md or b"" for r in records_list], dtype=np.bytes_)
+                if any(r.md is not None for r in records_list)
+                else None
+            ),
         )
 
 

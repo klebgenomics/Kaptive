@@ -278,7 +278,7 @@ class LocusInjector:
                 records.append(SeqRecord(id=f"plasmid_{i}".encode("ascii"), seq=bg_batch[2 + i].seq))
 
         locus_name = locus_rec.id.decode("utf-8")
-        asm_id = genome_id or f"sim_{db.metadata.keyword}_{locus_name}"
+        asm_id = (genome_id or f"sim_{db.metadata.keyword}_{locus_name}").encode("utf-8")
         assembly = GenomeAssembly(id=asm_id, contigs=Sequences.from_records(records))
         return InjectedGenome(
             assembly=assembly,
@@ -543,7 +543,7 @@ class SequenceShredder:
 
     def shred_assembly(self, assembly: GenomeAssembly, *, suffix: str = "shredded") -> GenomeAssembly:
         r"""Shred all contigs in a `GenomeAssembly` and return a new `GenomeAssembly`."""
-        return GenomeAssembly(id=f"{assembly.id}_{suffix}", contigs=self.shred(assembly.contigs))
+        return GenomeAssembly(id=assembly.id + f"_{suffix}".encode(), contigs=self.shred(assembly.contigs))
 
     @staticmethod
     def _mapped_expected_gene_intervals(
@@ -696,7 +696,7 @@ class SequenceShredder:
             perm = rng.permutation(len(draft_contigs))
             draft_contigs = self._freeze_nonempty_sequences(draft_contigs[perm])
 
-        return GenomeAssembly(id=f"{injected.assembly.id}_{suffix}", contigs=draft_contigs)
+        return GenomeAssembly(id=injected.assembly.id + f"_{suffix}".encode(), contigs=draft_contigs)
 
 
 class MaskedSerotyper(Serotyper):
@@ -744,6 +744,10 @@ class MaskedSerotyper(Serotyper):
         inst.partial_edge_tolerance = serotyper.partial_edge_tolerance
         inst.threads = serotyper.threads
         inst._protein_aligner = serotyper._protein_aligner
+        inst._kaptive_version_bytes = serotyper._kaptive_version_bytes
+        inst._db_name_bytes = serotyper._db_name_bytes
+        inst._db_version_bytes = serotyper._db_version_bytes
+        inst._db_organism_bytes = serotyper._db_organism_bytes
         inst._extra_locus_mask = serotyper._extra_locus_mask
         inst._expected_genes_per_locus = serotyper._expected_genes_per_locus
         inst._ref_prot_lengths = serotyper._ref_prot_lengths
@@ -974,16 +978,19 @@ class Stage1DegradationValidator:
     def verify_report(self, report: Stage1LocusReport) -> None:
         r"""Assert Stage-1 ground-truth invariants across intact and orthogonal degradation steps."""
         loc = report.locus_name
+        loc_b = loc.encode("utf-8")
         ctx = f"[{loc}, gc={report.gc:.2f}, strand={report.strand:+d}]"
 
         ir = report.intact_result
-        assert ir.best_locus_name == loc, f"{ctx} Intact mismatch: got {ir.best_locus_name!r}"
+        assert ir.best_locus_name == loc_b, f"{ctx} Intact mismatch: got {ir.best_locus_name.decode('utf-8')!r}"
         assert ir.typeable is True, (
             f"{ctx} Intact untypeable (problems={ir.problems.to_symbols().decode()!r})"
         )
 
         for n_cuts, fr in zip(self.fragmentation_cuts, report.fragmentation_results):
-            assert fr.best_locus_name == loc, f"{ctx} Frag({n_cuts} cuts) mismatch: got {fr.best_locus_name!r}"
+            assert fr.best_locus_name == loc_b, (
+                f"{ctx} Frag({n_cuts} cuts) mismatch: got {fr.best_locus_name.decode('utf-8')!r}"
+            )
             assert fr.typeable is True, f"{ctx} Frag({n_cuts} cuts) untypeable"
             assert len(fr.locus_pieces) >= 2, (
                 f"{ctx} Frag({n_cuts} cuts) expected >=2 pieces, got {len(fr.locus_pieces)}"
@@ -993,8 +1000,8 @@ class Stage1DegradationValidator:
             )
 
         md = report.moderate_dropout_result
-        assert md.best_locus_name == loc, (
-            f"{ctx} Dropout({self.moderate_dropout:.0%}) mismatch: got {md.best_locus_name!r}"
+        assert md.best_locus_name == loc_b, (
+            f"{ctx} Dropout({self.moderate_dropout:.0%}) mismatch: got {md.best_locus_name.decode('utf-8')!r}"
         )
         assert md.typeable is True, f"{ctx} Dropout({self.moderate_dropout:.0%}) untypeable"
         assert 0.5 <= md.best_locus_completeness < 1.0, (
@@ -1005,12 +1012,12 @@ class Stage1DegradationValidator:
         sd = report.severe_dropout_result
         assert sd.typeable is False, (
             f"{ctx} Dropout({self.severe_dropout:.0%}) stayed typeable "
-            f"(called={sd.best_locus_name!r}, completeness={sd.best_locus_completeness:.2%})"
+            f"(called={sd.best_locus_name.decode('utf-8')!r}, completeness={sd.best_locus_completeness:.2%})"
         )
 
         mv = report.moderate_divergence_result
-        assert mv.best_locus_name == loc, (
-            f"{ctx} Divergence({self.moderate_snp_rate:.1%}) mismatch: got {mv.best_locus_name!r}"
+        assert mv.best_locus_name == loc_b, (
+            f"{ctx} Divergence({self.moderate_snp_rate:.1%}) mismatch: got {mv.best_locus_name.decode('utf-8')!r}"
         )
         assert mv.typeable is True, (
             f"{ctx} Divergence({self.moderate_snp_rate:.1%}) untypeable "
@@ -1023,7 +1030,7 @@ class Stage1DegradationValidator:
         sv = report.severe_divergence_result
         assert sv.typeable is False, (
             f"{ctx} Divergence({self.severe_snp_rate:.0%}) stayed typeable "
-            f"(called={sv.best_locus_name!r}, completeness={sv.best_locus_completeness:.2%})"
+            f"(called={sv.best_locus_name.decode('utf-8')!r}, completeness={sv.best_locus_completeness:.2%})"
         )
 
     def validate(
@@ -1129,8 +1136,9 @@ class LocusCrossValidator:
     def verify_fold(self, fold: LoloFoldResult, *, id_threshold: float) -> None:
         r"""Assert positive self-typing and verify held-out locus is not indistinguishable from runner-up."""
         sr = fold.self_result
-        assert sr.best_locus_name == fold.locus_name, (
-            f"Self-typing locus mismatch for {fold.locus_name}: got {sr.best_locus_name}"
+        fold_b = fold.locus_name.encode("utf-8")
+        assert sr.best_locus_name == fold_b, (
+            f"Self-typing locus mismatch for {fold.locus_name}: got {sr.best_locus_name.decode('utf-8')}"
         )
         assert sr.best_locus_completeness == 1.0, (
             f"Self-typing completeness < 100% for {fold.locus_name}: {sr.best_locus_completeness:.2%}"
@@ -1146,19 +1154,20 @@ class LocusCrossValidator:
         lr = fold.lolo_result
         if lr is None:
             return
-        assert lr.best_locus_name != fold.locus_name, (
+        runner_up_str = lr.best_locus_name.decode("utf-8")
+        assert lr.best_locus_name != fold_b, (
             f"LOLO exclusion failed: held-out locus {fold.locus_name} was still selected!"
         )
         if self.is_deemed_identical(lr, id_threshold) and not self.is_allowed_cross_hit(
-            fold.locus_name, lr.best_locus_name
+            fold.locus_name, runner_up_str
         ):
             min_aa_id = float(np.min(lr.protein_identities[lr.gene_hits.is_inside]))
             raise AssertionError(
                 f"LOLO indistinguishable locus pair when holding out {fold.locus_name!r}: "
-                f"runner-up {lr.best_locus_name!r} called with zero problems and all genes >= "
+                f"runner-up {runner_up_str!r} called with zero problems and all genes >= "
                 f"id_threshold ({id_threshold:.2f}%, min_gene_aa_id={min_aa_id:.2f}%, "
-                f"mean_aa_id={lr.percent_identity:.2f}%, phenotype={lr.phenotype!r}). "
-                f"If {fold.locus_name!r} and {lr.best_locus_name!r} are intentional allelic sub-loci, "
+                f"mean_aa_id={lr.percent_identity:.2f}%, phenotype={lr.phenotype.decode('utf-8')!r}). "
+                f"If {fold.locus_name!r} and {runner_up_str!r} are intentional allelic sub-loci, "
                 f"add them to [lolo_allowlist]."
             )
 

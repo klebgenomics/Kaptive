@@ -145,11 +145,11 @@ class LocusComparisons:
 
     Attributes:
         edges (LocusComparisonEdges): Alignment edges between compared loci.
-        locus_names (tuple[str, ...]): Names of the compared loci.
+        locus_names (npt.NDArray[np.bytes_]): 1D byte string array of compared locus names.
         locus_lengths (npt.NDArray[np.int32]): Protein counts for each locus.
         locus_offsets (npt.NDArray[np.int32]): Global gene index offsets for each locus.
-        gene_names (npt.NDArray[np.object_]): Flattened array of gene identifiers.
-        gene_descriptions (npt.NDArray[np.object_]): Flattened array of gene descriptions.
+        gene_names (npt.NDArray[np.bytes_]): Flattened 1D byte string array of gene identifiers.
+        gene_descriptions (npt.NDArray[np.bytes_]): Flattened 1D byte string array of gene descriptions.
         gene_states (npt.NDArray[np.int8]): Flattened array of gene classification states.
         gene_intervals (Intervals): Pre-normalised physical gene intervals for plotting.
     """
@@ -157,17 +157,29 @@ class LocusComparisons:
     edges: LocusComparisonEdges
 
     # Metadata for the loci being compared
-    locus_names: tuple[str, ...]
+    locus_names: npt.NDArray[np.bytes_]
     locus_lengths: npt.NDArray[np.int32]
     locus_offsets: npt.NDArray[np.int32]
 
     # Global flattened arrays for all genes across all loci
-    gene_names: npt.NDArray[np.object_]
-    gene_descriptions: npt.NDArray[np.object_]
+    gene_names: npt.NDArray[np.bytes_]
+    gene_descriptions: npt.NDArray[np.bytes_]
     gene_states: npt.NDArray[np.int8]
 
     # The physical intervals of all genes, pre-normalised for plotting
     gene_intervals: Intervals
+
+    def __post_init__(self) -> None:
+        r"""Lock all metadata and index NumPy arrays to read-only."""
+        for attr in ("locus_names", "gene_names", "gene_descriptions"):
+            arr = getattr(self, attr)
+            if arr.dtype.itemsize == 0:
+                arr = arr.astype("S1")
+                object.__setattr__(self, attr, arr)
+            arr.flags.writeable = False
+        self.locus_lengths.flags.writeable = False
+        self.locus_offsets.flags.writeable = False
+        self.gene_states.flags.writeable = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -176,21 +188,28 @@ class LocusData:
 
     Attributes:
         proteins (Sequences): Protein sequences within the locus.
-        name (str): Locus identifier or name.
+        name (bytes): Locus byte identifier or name.
         backbone (Intervals): Physical genomic coordinates of genes in the locus.
         pieces (LocusPieces | None): Segmented contig piece layout, if fragmented.
         gene_ctg_indices (npt.NDArray[np.uint32] | None): Contig assignment indices for genes.
         gene_states (npt.NDArray[np.int8] | None): Array of GeneState integer values for genes in locus.
-        gene_descriptions (npt.NDArray[np.object_] | Sequence[str] | None): Product description strings for genes.
+        gene_descriptions (npt.NDArray[np.bytes_] | Sequence[bytes | str] | None): Product description bytes for genes.
     """
 
     proteins: Sequences
-    name: str
+    name: bytes
     backbone: Intervals
     pieces: "LocusPieces | None" = None
     gene_ctg_indices: npt.NDArray[np.uint32] | None = None
     gene_states: npt.NDArray[np.int8] | None = None
-    gene_descriptions: npt.NDArray[np.object_] | Sequence[str] | None = None
+    gene_descriptions: npt.NDArray[np.bytes_] | Sequence[bytes | str] | None = None
+
+    def __post_init__(self) -> None:
+        r"""Normalize `name` to immutable `bytes`."""
+        if isinstance(self.name, str):
+            object.__setattr__(self, "name", self.name.encode("utf-8"))
+        elif not isinstance(self.name, bytes):
+            object.__setattr__(self, "name", bytes(self.name))
 
 
 class LocusComparator:
@@ -232,60 +251,57 @@ class LocusComparator:
             LocusComparisons: Complete comparison results including pairwise edges and normalized intervals.
         """
         loci = [inp.proteins for inp in inputs]
-        locus_names = [inp.name for inp in inputs]
         backbones = [inp.backbone for inp in inputs]
         locus_pieces = [inp.pieces for inp in inputs]
         gene_ctg_indices = [inp.gene_ctg_indices for inp in inputs]
 
         n_loci = len(loci)
-
-        # Build global sequences to extract metadata
-        global_seqs = Sequences.concat(loci) if n_loci > 0 else Sequences.empty()
-        decoded_gene_names = (
-            np.strings.decode(global_seqs.ids, "utf-8") if len(global_seqs.ids) > 0 else np.empty(0, dtype=np.str_)
+        locus_names_arr = (
+            np.array([inp.name for inp in inputs], dtype=np.bytes_) if n_loci > 0 else np.empty(0, dtype="S1")
         )
-        gene_names = np.asarray(decoded_gene_names, dtype=object)
+        gene_names = (
+            np.concatenate([inp.proteins.ids for inp in inputs])
+            if n_loci > 0 and any(len(inp.proteins) > 0 for inp in inputs)
+            else np.empty(0, dtype="S1")
+        )
 
-        desc_list = []
-        state_list = []
+        desc_list: list[npt.NDArray[np.bytes_]] = []
+        state_list: list[npt.NDArray[np.int8]] = []
         for inp in inputs:
             n_genes = len(inp.proteins)
             if len(inp.backbone) != n_genes:
                 raise ValueError(
-                    f"Locus '{inp.name}': backbone length ({len(inp.backbone)}) "
+                    f"Locus '{inp.name.decode('utf-8')}': backbone length ({len(inp.backbone)}) "
                     f"does not match protein count ({n_genes})"
                 )
 
             if inp.gene_descriptions is not None:
-                raw_desc = np.asarray(inp.gene_descriptions)
-                if raw_desc.dtype.kind in ("S", "a"):
-                    decoded_desc = (
-                        np.strings.decode(raw_desc, "utf-8") if raw_desc.size > 0 else np.empty(0, dtype=np.str_)
-                    )
-                    d_arr = np.asarray(decoded_desc, dtype=object)
-                elif raw_desc.dtype == object or any(isinstance(x, (bytes, np.bytes_)) for x in raw_desc.flat):
-                    decoded_list = [
-                        x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x) if x is not None else ""
-                        for x in raw_desc.flat
-                    ]
-                    d_arr = np.asarray(decoded_list, dtype=object).reshape(raw_desc.shape)
+                raw_desc = inp.gene_descriptions
+                if isinstance(raw_desc, np.ndarray) and raw_desc.dtype.kind in ("S", "a"):
+                    d_arr = raw_desc if raw_desc.dtype.itemsize > 0 else raw_desc.astype("S1")
                 else:
-                    d_arr = np.asarray(raw_desc, dtype=object)
+                    raw_seq = raw_desc.tolist() if isinstance(raw_desc, np.ndarray) else raw_desc
+                    encoded_list = [
+                        x.encode("utf-8") if isinstance(x, str) else bytes(x) if x is not None else b"" for x in raw_seq
+                    ]
+                    d_arr = np.array(encoded_list, dtype=np.bytes_) if encoded_list else np.empty(0, dtype="S1")
+                if d_arr.dtype.itemsize == 0:
+                    d_arr = d_arr.astype("S1")
 
                 if len(d_arr) != n_genes:
                     raise ValueError(
-                        f"Locus '{inp.name}': gene_descriptions length ({len(d_arr)}) "
+                        f"Locus '{inp.name.decode('utf-8')}': gene_descriptions length ({len(d_arr)}) "
                         f"does not match protein count ({n_genes})"
                     )
                 desc_list.append(d_arr)
             else:
-                desc_list.append(np.array([""] * n_genes, dtype=object))
+                desc_list.append(np.zeros(n_genes, dtype="S1"))
 
             if inp.gene_states is not None:
                 s_arr = np.asarray(inp.gene_states, dtype=np.int8)
                 if len(s_arr) != n_genes:
                     raise ValueError(
-                        f"Locus '{inp.name}': gene_states length ({len(s_arr)}) "
+                        f"Locus '{inp.name.decode('utf-8')}': gene_states length ({len(s_arr)}) "
                         f"does not match protein count ({n_genes})"
                     )
                 state_list.append(s_arr)
@@ -295,10 +311,10 @@ class LocusComparator:
                 state_list.append(np.full(n_genes, GeneState.NORMAL.value, dtype=np.int8))
 
         if n_loci > 0:
-            gene_descriptions = np.concatenate(desc_list, dtype=object)
+            gene_descriptions = np.concatenate(desc_list)
             gene_states = np.concatenate(state_list, dtype=np.int8)
         else:
-            gene_descriptions = np.empty(0, dtype=object)
+            gene_descriptions = np.empty(0, dtype="S1")
             gene_states = np.empty(0, dtype=np.int8)
 
         # Normalise backbones
@@ -346,7 +362,7 @@ class LocusComparator:
             edges = LocusComparisonEdges.empty()
             return LocusComparisons(
                 edges=edges,
-                locus_names=tuple(locus_names),
+                locus_names=locus_names_arr,
                 locus_lengths=locus_lengths,
                 locus_offsets=locus_offsets,
                 gene_names=gene_names,
@@ -394,7 +410,7 @@ class LocusComparator:
 
         return LocusComparisons(
             edges=edges,
-            locus_names=tuple(locus_names),
+            locus_names=locus_names_arr,
             locus_lengths=locus_lengths,
             locus_offsets=locus_offsets,
             gene_names=gene_names,

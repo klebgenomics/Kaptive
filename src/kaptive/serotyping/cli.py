@@ -83,17 +83,23 @@ class ResultExporter:
 
         if loci_dir := getattr(args, "loci", None):
             self.writers.append(
-                lambda r: (loci_dir / f"{r.genome}_{self.file_suffix}.fna").write_bytes(r.locus_seqs.to_fasta())
+                lambda r: (loci_dir / f"{r.genome.decode('utf-8')}_{self.file_suffix}.fna").write_bytes(
+                    r.locus_seqs.to_fasta()
+                )
             )
 
         if genes_dir := getattr(args, "genes", None):
             self.writers.append(
-                lambda r: (genes_dir / f"{r.genome}_{self.file_suffix}.ffn").write_bytes(r.gene_seqs.to_fasta())
+                lambda r: (genes_dir / f"{r.genome.decode('utf-8')}_{self.file_suffix}.ffn").write_bytes(
+                    r.gene_seqs.to_fasta()
+                )
             )
 
         if proteins_dir := getattr(args, "proteins", None):
             self.writers.append(
-                lambda r: (proteins_dir / f"{r.genome}_{self.file_suffix}.faa").write_bytes(r.translations.to_fasta())
+                lambda r: (proteins_dir / f"{r.genome.decode('utf-8')}_{self.file_suffix}.faa").write_bytes(
+                    r.translations.to_fasta()
+                )
             )
 
         if plot_dir := getattr(args, "plots", None):
@@ -103,7 +109,7 @@ class ResultExporter:
                 cli.exit("plotly not installed. Please run: pip install kaptive[plot]")
             self.writers.append(
                 lambda r: SerotypingResultPlotter()(r).write_html(
-                    plot_dir / f"{r.genome}_{self.file_suffix}.html",
+                    plot_dir / f"{r.genome.decode('utf-8')}_{self.file_suffix}.html",
                     include_plotlyjs="cdn",
                     full_html=True,
                 )

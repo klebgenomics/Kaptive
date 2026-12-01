@@ -629,7 +629,7 @@ class SerotypingResultPlotter(BasePlotter):
 
         self._apply_standard_layout(
             fig=fig,
-            title=f"Serotype Result: {result.best_locus_name} ({result.phenotype})",
+            title=f"Serotype Result: {result.best_locus_name.decode('utf-8')} ({result.phenotype.decode('utf-8')})",
             xaxis=dict(
                 tickmode="array",
                 tickvals=tick_vals,
@@ -806,6 +806,9 @@ class LocusComparisonPlotter(BasePlotter):
         strands = comparisons.gene_intervals.strands
 
         y_positions = -np.arange(n_loci, dtype=np.float64) * 2.0
+        decoded_locus_names = np.strings.decode(comparisons.locus_names, "utf-8").tolist()
+        decoded_gene_names = np.strings.decode(comparisons.gene_names, "utf-8").tolist()
+        decoded_gene_descs = np.strings.decode(comparisons.gene_descriptions, "utf-8").tolist()
 
         # 3. Plot Backbones using LocusBackbonePlotter
         backbone_x: list[float | None] = []
@@ -897,9 +900,9 @@ class LocusComparisonPlotter(BasePlotter):
 
                     link_texts = [
                         (
-                            f"<b>Query:</b> {comparisons.locus_names[global_to_locus[q_idx[i]]]} "
+                            f"<b>Query:</b> {decoded_locus_names[global_to_locus[q_idx[i]]]} "
                             f"({starts[q_idx[i]]}-{ends[q_idx[i]]})<br>"
-                            f"<b>Target:</b> {comparisons.locus_names[global_to_locus[t_idx[i]]]} "
+                            f"<b>Target:</b> {decoded_locus_names[global_to_locus[t_idx[i]]]} "
                             f"({starts[t_idx[i]]}-{ends[t_idx[i]]})<br>"
                             f"<b>Identity:</b> {pidents[i]:.1f}%"
                         )
@@ -927,9 +930,9 @@ class LocusComparisonPlotter(BasePlotter):
         )
 
         cluster_hover_texts = [
-            f"<b>Locus:</b> {comparisons.locus_names[global_to_locus[i]]}<br>"
-            f"<b>Gene:</b> {comparisons.gene_names[i]}<br>"
-            f"<b>Product:</b> {comparisons.gene_descriptions[i]}<br>"
+            f"<b>Locus:</b> {decoded_locus_names[global_to_locus[i]]}<br>"
+            f"<b>Gene:</b> {decoded_gene_names[i]}<br>"
+            f"<b>Product:</b> {decoded_gene_descs[i]}<br>"
             f"<b>Coordinates:</b> {starts[i]}-{ends[i]}<br>"
             f"<b>State:</b> {GeneStyleManager.STATE_NAMES.get(int(states_arr[i]), 'NORMAL')}<br>"
             f"<b>Cluster:</b> {labels[i] if labels[i] >= 0 else 'Unique'}"
@@ -953,7 +956,7 @@ class LocusComparisonPlotter(BasePlotter):
             yaxis=dict(
                 tickmode="array",
                 tickvals=y_positions.tolist(),
-                ticktext=comparisons.locus_names,
+                ticktext=decoded_locus_names,
                 showgrid=False,
                 zeroline=False,
             ),

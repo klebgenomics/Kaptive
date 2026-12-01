@@ -129,12 +129,12 @@ class SerotypeExpectation:
     def verify(self, result: SerotypingResult | None) -> None:
         r"""Assert that `result` satisfies all declared expectations for this row."""
         assert result is not None, f"[{self.test_id}] Serotyper returned None"
-        assert result.best_locus_name == self.locus, (
-            f"[{self.test_id}] Expected locus {self.locus!r}, got {result.best_locus_name!r} "
+        assert result.best_locus_name == self.locus.encode("utf-8"), (
+            f"[{self.test_id}] Expected locus {self.locus!r}, got {result.best_locus_name.decode('utf-8')!r} "
             f"(completeness={result.best_locus_completeness:.2%})"
         )
-        assert result.phenotype == self.phenotype, (
-            f"[{self.test_id}] Expected phenotype {self.phenotype!r}, got {result.phenotype!r}"
+        assert result.phenotype == self.phenotype.encode("utf-8"), (
+            f"[{self.test_id}] Expected phenotype {self.phenotype!r}, got {result.phenotype.decode('utf-8')!r}"
         )
         assert result.typeable is self.typeable, (
             f"[{self.test_id}] Expected typeable={self.typeable}, got {result.typeable} "
@@ -147,9 +147,10 @@ class SerotypeExpectation:
                 f"({result.problems.to_symbols().decode()!r})"
             )
         if self.missing_genes is not None:
-            assert set(result.missing_expected_genes) == set(self.missing_genes), (
+            got_missing = {bytes(g).decode("utf-8") for g in result.missing_expected_genes.tolist()}
+            assert got_missing == set(self.missing_genes), (
                 f"[{self.test_id}] Expected missing_expected_genes={self.missing_genes}, "
-                f"got {result.missing_expected_genes}"
+                f"got {sorted(got_missing)}"
             )
         if self.min_coverage is not None:
             assert result.percent_coverage >= self.min_coverage, (

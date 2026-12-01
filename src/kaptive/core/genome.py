@@ -104,17 +104,16 @@ class GenomeAssembly:
     and supports thread-safe, lazy-cached index creation for high-performance sequence alignment.
 
     Attributes:
-        id (str): Unique genome assembly identifier.
+        id (bytes): Unique genome assembly byte identifier.
         contigs (Sequences): Structure-of-Arrays container [`Sequences`][kaptive.core.seq.Sequences]
             holding all contig sequences.
-        id_map (dict[bytes, int]): Mapping from contig byte ID to sequence index within `contigs`.
     """
 
     _SEQUENCE_FILE_REGEX = re_compile(r"\.(?P<ext>f(asta|a|na|fn|as))(\.(?P<compression>gz|bz2|xz))?$")
     _OPENERS: ClassVar[dict[str, Callable[..., Any]]] = {"gz": gzopen, "bz2": bzopen, "xz": lzopen}
-    id: str
+    id: bytes
     contigs: Sequences
-    id_map: dict[bytes, int] = field(init=False, repr=False, hash=False, compare=False)
+    _id_map: dict[bytes, int] | None = field(default=None, init=False, repr=False, hash=False, compare=False)
     _rammappy_indices: dict[tuple[int, int], Index] = field(
         default_factory=dict, init=False, repr=False, hash=False, compare=False
     )
@@ -123,8 +122,19 @@ class GenomeAssembly:
     )
 
     def __post_init__(self) -> None:
-        r"""Initialize derived fields such as `id_map` after dataclass creation."""
-        object.__setattr__(self, "id_map", {bytes(name): i for i, name in enumerate(self.contigs.ids.tolist())})
+        r"""Normalize `id` to immutable `bytes` after dataclass creation."""
+        if isinstance(self.id, str):
+            object.__setattr__(self, "id", self.id.encode("utf-8"))
+        elif not isinstance(self.id, bytes):
+            object.__setattr__(self, "id", bytes(self.id))
+
+    @property
+    def id_map(self) -> dict[bytes, int]:
+        r"""Lazily constructed mapping from contig byte ID to sequence index within `contigs`."""
+        if (mapping := self._id_map) is None:
+            mapping = {bytes(name): i for i, name in enumerate(self.contigs.ids.tolist())}
+            object.__setattr__(self, "_id_map", mapping)
+        return mapping
 
     @classmethod
     def ensure(cls, genome: GenomeAssembly | str | Path | IO[bytes]) -> Self:
@@ -162,12 +172,12 @@ class GenomeAssembly:
         return iter(self.contigs)
 
     def __str__(self) -> str:
-        r"""Return the string representation of the assembly.
+        r"""Return the UTF-8 string representation of the assembly identifier.
 
         Returns:
-            str: Assembly identifier string (`id`).
+            str: Decoded assembly identifier string (`id`).
         """
-        return self.id
+        return self.id.decode("utf-8")
 
     def __getitem__(self, item: bytes) -> npt.NDArray[np.uint8]:
         r"""Retrieve a read-only `uint8` sequence view for a contig by its byte identifier.
@@ -237,32 +247,34 @@ class GenomeAssembly:
             raise NotImplementedError(f"Unsupported format: {filepath}")
 
         with cls._OPENERS.get(m.group("compression"), open)(filepath, mode="rb") as handle:
-            return cls.from_stream(handle, filepath.name.removesuffix(m.group()))
+            return cls.from_stream(handle, filepath.name.removesuffix(m.group()).encode("utf-8"))
 
     @classmethod
-    def from_stream(cls, handle: IO[bytes], id_: str | None = None) -> Self:
+    def from_stream(cls, handle: IO[bytes], id_: bytes | str | None = None) -> Self:
         r"""Load a genome assembly from an open binary stream.
 
         Args:
             handle (IO[bytes]): Open binary FASTA stream handle.
-            id_ (str | None): Custom assembly identifier. If None, derived from
-                handle name or defaults to `'unknown'`.
+            id_ (bytes | str | None): Custom assembly identifier. If None, derived from
+                handle name or defaults to `b"unknown"`.
 
         Returns:
             GenomeAssembly: Loaded [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly] instance.
         """
+        raw_id: bytes | str = id_ if id_ is not None else getattr(handle, "name", b"unknown")
         with FastaReader(handle) as records:
-            return cls.from_records(id_ or getattr(handle, "name", "unknown"), records)
+            return cls.from_records(raw_id, records)
 
     @classmethod
-    def from_records(cls, id_: str, records: Iterable[SeqRecord]) -> Self:
+    def from_records(cls, id_: bytes | str, records: Iterable[SeqRecord]) -> Self:
         r"""Construct a [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly] from sequence records.
 
         Args:
-            id_ (str): Genome assembly identifier.
+            id_ (bytes | str): Genome assembly byte or string identifier.
             records (Iterable[SeqRecord]): Iterable of [`SeqRecord`][kaptive.core.seq.SeqRecord] objects.
 
         Returns:
             GenomeAssembly: Constructed [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly] instance.
         """
-        return cls(id_, Sequences.from_records(records))
+        id_bytes = id_.encode("utf-8") if isinstance(id_, str) else bytes(id_)
+        return cls(id_bytes, Sequences.from_records(records))

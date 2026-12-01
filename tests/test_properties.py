@@ -298,7 +298,7 @@ class TestCoreSoAProperties:
         flip_second: bool,
     ) -> None:
         contigs = SequenceGenerator(gc=0.5, seed=seed).generate([2_500, 2_000], prefix=b"ctg")
-        asm = GenomeAssembly(id="asm_0", contigs=contigs)
+        asm = GenomeAssembly(id=b"asm_0", contigs=contigs)
         q1 = contigs.extract(
             np.array([0], dtype=np.int32),
             np.array([200], dtype=np.int32),
@@ -517,7 +517,7 @@ class TestDatabaseCompilationAndSchemaProperties:
         )
 
         locus_data = db.get_locus_data("loc_0")
-        assert locus_data.name == "loc_0"
+        assert locus_data.name == b"loc_0"
         np.testing.assert_array_equal(locus_data.proteins.ids, np.array([b"loc_0_01_gA", b"loc_0_02"], dtype=np.bytes_))
 
         cache_dir = tmp_path / "cache"
@@ -665,9 +665,12 @@ class TestDatabaseCompilationAndSchemaProperties:
         ctg0 = np.concatenate((flanks[0].seq, np.frombuffer(loc_a_bytes, dtype=np.uint8), flanks[1].seq))
         ctg1 = np.frombuffer(g_extra[:360], dtype=np.uint8).copy()  # 30% unlinked paralog fragment!
         asm = GenomeAssembly(
-            id="sim_nested",
+            id=b"sim_nested",
             contigs=Sequences.from_records([SeqRecord(b"ctg_0", ctg0), SeqRecord(b"ctg_1", ctg1)]),
         )
+        assert asm._id_map is None
+        assert np.array_equal(asm[b"ctg_0"], ctg0)
+        assert asm._id_map is not None
 
         # Verify (k, w)-keyed index cache isolation on GenomeAssembly
         idx_14_8 = asm.get_rammappy_index(k=14, w=8, threads=1)
@@ -675,13 +678,39 @@ class TestDatabaseCompilationAndSchemaProperties:
         assert idx_14_8.kmer_size == 14 and idx_14_8.window_size == 8
         assert idx_13_6.kmer_size == 13 and idx_13_6.window_size == 6
 
+        raw_alns = serotyper.align_genes(asm)
+        assert raw_alns.cs is None and raw_alns.md is None
+        if len(raw_alns) >= 2:
+            sub_alns = raw_alns[0:2]
+            assert np.shares_memory(sub_alns.cigars.data, raw_alns.cigars.data)
+            mask_idx = np.array([0, len(raw_alns) - 1], dtype=np.int32)
+            gathered_cigars = raw_alns.cigars[mask_idx]
+            assert np.array_equal(gathered_cigars[0], raw_alns.cigars[0])
+            assert np.array_equal(gathered_cigars[1], raw_alns.cigars[len(raw_alns) - 1])
+
+        assert np.shares_memory(db.translations[1:4].seqs, db.translations.seqs)
+
         res = serotyper(asm)
         assert res is not None
-        assert res.best_locus_name == "loc_a"
+        assert res.best_locus_name == b"loc_a"
+        assert res.phenotype == b"type_a"
+        assert res.genome == b"sim_nested"
         assert res.best_locus_completeness == 1.0
         assert len(res.locus_pieces) == 1
         assert res.length_discrepancy == 0.0
         assert res.problems == SerotypingProblem.NONE
+
+        from kaptive.compare import LocusComparator
+        from kaptive.plotting import LocusComparisonPlotter, SerotypingResultPlotter
+
+        comps = LocusComparator()([res.to_locus_data(), db.get_locus_data(b"loc_a")])
+        assert comps.locus_names.dtype.kind == "S"
+        assert comps.gene_names.dtype.kind == "S"
+        assert comps.gene_descriptions.dtype.kind == "S"
+        fig_single = SerotypingResultPlotter()(res)
+        fig_comp = LocusComparisonPlotter()(comps)
+        assert "loc_a" in str(fig_single.layout.title.text)
+        assert len(fig_comp.data) > 0
 
 
 class TestSerotypingReportingProperties:
@@ -748,14 +777,14 @@ class TestSerotypingReportingProperties:
         )
 
         result = SerotypingResult(
-            kaptive_version="3.0.0",
-            database_name="db_0",
-            database_version="1.0.0",
-            database_organism="org_0",
+            kaptive_version=b"3.0.0",
+            database_name=b"db_0",
+            database_version=b"1.0.0",
+            database_organism=b"org_0",
             database_taxon=1,
-            genome="asm_0",
+            genome=b"asm_0",
             best_locus_idx=0,
-            best_locus_name="loc_0",
+            best_locus_name=b"loc_0",
             best_locus_score=10.0,
             best_locus_completeness=1.0,
             length_discrepancy=0.0,
@@ -768,9 +797,9 @@ class TestSerotypingReportingProperties:
             translations=prot_seqs,
             percent_identity=99.0,
             percent_coverage=100.0,
-            phenotype="type_0",
+            phenotype=b"type_0",
             typeable=True,
-            missing_expected_genes=(),
+            missing_expected_genes=np.empty(0, dtype="S1"),
             expected_gene_count=max(1, int(np.sum(is_expected))),
         )
         row = KaptiveRow.from_result(result)
@@ -815,7 +844,10 @@ class TestSerotypingReportingProperties:
         gene_ids_arr = np.strings.mod(b"loc0_%02d", gene_indices + 1)
 
         found_unique = set(int(x) for x in gene_indices)
-        missing_genes = tuple(f"loc0_{idx + 1:02d}" for idx in range(expected_total) if idx not in found_unique)
+        missing_list = [
+            f"loc0_{idx + 1:02d}".encode("ascii") for idx in range(expected_total) if idx not in found_unique
+        ]
+        missing_genes = np.array(missing_list, dtype=np.bytes_) if missing_list else np.empty(0, dtype="S1")
 
         if n_hits > 0:
             starts = np.arange(n_hits, dtype=np.int32) * 300
@@ -852,14 +884,14 @@ class TestSerotypingReportingProperties:
         )
         completeness = n_in / expected_total
         result = SerotypingResult(
-            kaptive_version="3.0.0",
-            database_name="db_0",
-            database_version="1.0.0",
-            database_organism="org_0",
+            kaptive_version=b"3.0.0",
+            database_name=b"db_0",
+            database_version=b"1.0.0",
+            database_organism=b"org_0",
             database_taxon=1,
-            genome="asm_0",
+            genome=b"asm_0",
             best_locus_idx=0,
-            best_locus_name="loc0",
+            best_locus_name=b"loc0",
             best_locus_score=10.0,
             best_locus_completeness=completeness,
             length_discrepancy=0.0,
@@ -872,7 +904,7 @@ class TestSerotypingReportingProperties:
             translations=prot_seqs,
             percent_identity=99.5,
             percent_coverage=100.0,
-            phenotype="type_0",
+            phenotype=b"type_0",
             typeable=completeness >= 0.5,
             missing_expected_genes=missing_genes,
             expected_gene_count=expected_total,

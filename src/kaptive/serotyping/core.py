@@ -105,6 +105,10 @@ class Serotyper:
         self.partial_edge_tolerance: int = partial_edge_tolerance
         self.threads: int = threads
         self._protein_aligner = PairwiseAligner()
+        self._kaptive_version_bytes: bytes = __version__.encode("utf-8")
+        self._db_name_bytes: bytes = self._db.metadata.name.encode("utf-8")
+        self._db_version_bytes: bytes = self._db.metadata.version.encode("utf-8")
+        self._db_organism_bytes: bytes = self._db.metadata.organism.encode("utf-8")
 
         # Count expected genes per locus for weighting and mark Extra-genes pseudo-loci
         n_loci = len(self._db.loci)
@@ -427,7 +431,7 @@ class Serotyper:
                             [p_strands[i] for i in ord_p],
                         )
 
-        best_locus_name = self._db.loci.ids[best_locus_idx].decode("utf-8")
+        best_locus_name = bytes(self._db.loci.ids[best_locus_idx])
         best_locus_score_val = float(best_dp_score) if best_dp_score >= 0 else float(final_locus_scores[best_locus_idx])
 
         # Operon-overlap-safe gene culling (excluding internal micro-hits below min_gene_coverage,
@@ -624,11 +628,7 @@ class Serotyper:
         # Identify missing expected genes (absent from both inside and non-spurious outside hits, matching Kaptive 3.0)
         found_expected_indices = np.unique(gene_hits.gene_indices[gene_hits.is_expected])
         missing_indices = np.setdiff1d(expected_gene_indices, found_expected_indices, assume_unique=True)
-        missing_expected_genes = (
-            tuple(np.strings.decode(self._db.genes.ids[missing_indices], "utf-8").tolist())
-            if len(missing_indices) > 0
-            else ()
-        )
+        missing_expected_genes = self._db.genes.ids[missing_indices]
 
         # Normal genes that fall below the identity threshold are considered NOVEL
         below_threshold = (gene_states == GeneState.NORMAL.value) & (prot_idents < self._db.metadata.id_threshold)
@@ -637,7 +637,7 @@ class Serotyper:
         pident = float(np.mean(valid_pidents)) if valid_pidents.size > 0 else 0.0
 
         # Phenotype Evaluation phase -----------------------------------------------------------------------------------
-        base_phenotype = self._db.serotypes[best_locus_idx].decode("utf-8")
+        base_phenotype = bytes(self._db.serotypes[best_locus_idx])
         phenotypes = self._db.phenotypes
 
         if len(phenotypes) > 0:
@@ -675,12 +675,12 @@ class Serotyper:
 
                 if len(replacements := valid_indices[~is_suffix]) > 0:
                     best_rep_idx = replacements[np.argmax(phenotypes.priorities[replacements])]
-                    base_phenotype = phenotypes.ids[best_rep_idx].decode("utf-8")
+                    base_phenotype = bytes(phenotypes.ids[best_rep_idx])
 
                 if len(suffixes := valid_indices[is_suffix]) > 0:
                     sorted_suffixes = suffixes[np.argsort(-phenotypes.priorities[suffixes])]
-                    suffix_strs = [phenotypes.ids[i].decode("utf-8") for i in sorted_suffixes]
-                    base_phenotype = f"{base_phenotype}{''.join(suffix_strs)}"
+                    suffix_bytes = b"".join(bytes(phenotypes.ids[i]) for i in sorted_suffixes)
+                    base_phenotype = base_phenotype + suffix_bytes
 
         # Confidence evaluation phase ----------------------------------------------------------------------------------
         typeable = True
@@ -701,10 +701,10 @@ class Serotyper:
 
         # Return result object -----------------------------------------------------------------------------------------
         return SerotypingResult(
-            kaptive_version=__version__,
-            database_name=self._db.metadata.name,
-            database_version=self._db.metadata.version,
-            database_organism=self._db.metadata.organism,
+            kaptive_version=self._kaptive_version_bytes,
+            database_name=self._db_name_bytes,
+            database_version=self._db_version_bytes,
+            database_organism=self._db_organism_bytes,
             database_taxon=self._db.metadata.taxon,
             genome=genome.id,
             best_locus_idx=best_locus_idx,

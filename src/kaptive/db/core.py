@@ -154,17 +154,12 @@ class Database:
         length = int(self.locus_gene_lengths[locus_idx])
 
         desc_ids = self.gene_description_ids[start : start + length]
-        decoded_descs = (
-            np.strings.decode(self.description_keys[desc_ids], "utf-8")
-            if len(desc_ids) > 0
-            else np.empty(0, dtype=np.str_)
-        )
-        descriptions = np.asarray(decoded_descs, dtype=object)
+        descriptions = self.description_keys[desc_ids] if len(desc_ids) > 0 else np.empty(0, dtype="S1")
         states = np.full(length, GeneState.NORMAL.value, dtype=np.int8)
 
         return LocusData(
             proteins=self.translations[start : start + length],
-            name=locus_str,
+            name=locus_bytes,
             backbone=self.gene_intervals[start : start + length],
             pieces=None,
             gene_ctg_indices=None,

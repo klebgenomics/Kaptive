@@ -498,14 +498,14 @@ class SerotypingResult:
     and sequence objects ([`Sequences`][kaptive.core.seq.Sequences]) for downstream processing.
 
     Attributes:
-        kaptive_version (str): Version of Kaptive software that produced result.
-        database_name (str): Name of target locus reference database.
-        database_version (str): Version tag of reference database.
-        database_organism (str): Target organism description in database.
+        kaptive_version (bytes): UTF-8 byte version of Kaptive software that produced result.
+        database_name (bytes): UTF-8 byte name of target locus reference database.
+        database_version (bytes): UTF-8 byte version tag of reference database.
+        database_organism (bytes): UTF-8 byte target organism description in database.
         database_taxon (int): NCBI taxonomy ID of database.
-        genome (str): Sample genome assembly identifier or filename.
+        genome (bytes): UTF-8 byte sample genome assembly identifier or filename.
         best_locus_idx (int): Index of best-matching locus in database.
-        best_locus_name (str): Identifier name of best-matching locus.
+        best_locus_name (bytes): UTF-8 byte identifier name of best-matching locus.
         best_locus_score (float): Alignment score for best-matching locus.
         best_locus_completeness (float): Proportion of expected genes found in locus (0.0 to 1.0).
         locus_pieces (LocusPieces): Locus piece bounding coordinates container.
@@ -519,20 +519,20 @@ class SerotypingResult:
         percent_identity (float): Overall nucleotide identity percentage across locus.
         percent_coverage (float): Overall reference coverage percentage.
         protein_identities (npt.NDArray[np.float32]): Per-gene protein identity percentages.
-        phenotype (str): Inferred serotype phenotype description.
+        phenotype (bytes): UTF-8 byte inferred serotype phenotype description.
         typeable (bool): Flag indicating if confidence criteria for serotype call were met.
-        missing_expected_genes (tuple[str, ...]): Identifiers of missing expected locus genes.
+        missing_expected_genes (npt.NDArray[np.bytes_]): 1D byte string array of missing expected locus gene IDs.
         expected_gene_count (int): Invariant total count of expected genes in the best-matching reference locus.
     """
 
-    kaptive_version: str
-    database_name: str
-    database_version: str
-    database_organism: str
+    kaptive_version: bytes
+    database_name: bytes
+    database_version: bytes
+    database_organism: bytes
     database_taxon: int
-    genome: str
+    genome: bytes
     best_locus_idx: int
-    best_locus_name: str
+    best_locus_name: bytes
     best_locus_score: float
     best_locus_completeness: float  # Proportion of genes found
     locus_pieces: LocusPieces
@@ -545,14 +545,44 @@ class SerotypingResult:
     percent_identity: float
     percent_coverage: float
     protein_identities: npt.NDArray[np.float32]
-    phenotype: str
+    phenotype: bytes
     typeable: bool
-    missing_expected_genes: tuple[str, ...]
+    missing_expected_genes: npt.NDArray[np.bytes_]
     expected_gene_count: int = -1
     problems: SerotypingProblem = field(init=False)
 
     def __post_init__(self) -> None:
-        r"""Compute `expected_gene_count` fallback if omitted and assign quality bitflags (`problems`)."""
+        r"""Normalize byte fields, compute `expected_gene_count` fallback, and assign quality bitflags (`problems`)."""
+        for scalar_attr in (
+            "kaptive_version",
+            "database_name",
+            "database_version",
+            "database_organism",
+            "genome",
+            "best_locus_name",
+            "phenotype",
+        ):
+            val = getattr(self, scalar_attr)
+            if isinstance(val, str):
+                object.__setattr__(self, scalar_attr, val.encode("utf-8"))
+            elif not isinstance(val, bytes):
+                object.__setattr__(self, scalar_attr, bytes(val))
+
+        miss = self.missing_expected_genes
+        if not isinstance(miss, np.ndarray) or miss.dtype.kind not in ("S", "a"):
+            raw_items = miss.tolist() if isinstance(miss, np.ndarray) else list(miss)
+            encoded = [x.encode("utf-8") if isinstance(x, str) else bytes(x) for x in raw_items]
+            miss_arr = np.array(encoded, dtype=np.bytes_) if encoded else np.empty(0, dtype="S1")
+            if miss_arr.dtype.itemsize == 0:
+                miss_arr = miss_arr.astype("S1")
+            miss_arr.flags.writeable = False
+            object.__setattr__(self, "missing_expected_genes", miss_arr)
+        else:
+            if miss.dtype.itemsize == 0:
+                miss = miss.astype("S1")
+                object.__setattr__(self, "missing_expected_genes", miss)
+            miss.flags.writeable = False
+
         if self.expected_gene_count < 0:
             found_exp = np.unique(self.gene_hits.gene_indices[self.gene_hits.is_expected])
             inferred_total = len(found_exp) + len(self.missing_expected_genes)
@@ -589,15 +619,26 @@ class SerotypingResult:
         Returns:
             SerotypingResult: Reconstructed [`SerotypingResult`][kaptive.serotyping.models.SerotypingResult] instance.
         """
+
+        def _enc(raw: str | bytes) -> bytes:
+            return raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+
+        raw_missing = data.get("missing_expected_genes", [])
+        if len(raw_missing) == 0:
+            missing_arr = np.empty(0, dtype="S1")
+        else:
+            missing_arr = np.array([_enc(g) for g in raw_missing], dtype=np.bytes_)
+        missing_arr.flags.writeable = False
+
         return cls(
-            kaptive_version=data["kaptive_version"],
-            database_name=data["database_name"],
-            database_version=data["database_version"],
-            database_organism=data["database_organism"],
+            kaptive_version=_enc(data["kaptive_version"]),
+            database_name=_enc(data["database_name"]),
+            database_version=_enc(data["database_version"]),
+            database_organism=_enc(data["database_organism"]),
             database_taxon=data["database_taxon"],
-            genome=data["genome"],
+            genome=_enc(data["genome"]),
             best_locus_idx=data["best_locus_idx"],
-            best_locus_name=data["best_locus_name"],
+            best_locus_name=_enc(data["best_locus_name"]),
             best_locus_score=data["best_locus_score"],
             best_locus_completeness=data["best_locus_completeness"],
             length_discrepancy=data["length_discrepancy"],
@@ -606,9 +647,9 @@ class SerotypingResult:
             gene_states=np.array(data["gene_states"], dtype=np.int8),
             percent_identity=data["percent_identity"],
             percent_coverage=data["percent_coverage"],
-            phenotype=data["phenotype"],
+            phenotype=_enc(data["phenotype"]),
             typeable=data["typeable"],
-            missing_expected_genes=tuple(data.get("missing_expected_genes", [])),
+            missing_expected_genes=missing_arr,
             expected_gene_count=int(data.get("expected_gene_count", -1)),
             locus_seqs=Sequences.from_dict(data["locus_seqs"]),
             gene_seqs=Sequences.from_dict(data["gene_seqs"]),
@@ -628,12 +669,6 @@ class SerotypingResult:
         from kaptive.compare import LocusData
 
         mask = self.gene_hits.is_inside & ~self.gene_hits.is_extra
-        masked_descs = self.gene_hits.product_descriptions[mask]
-        descriptions = np.asarray(
-            np.strings.decode(masked_descs, "utf-8") if len(masked_descs) > 0 else np.empty(0, dtype=np.str_),
-            dtype=object,
-        )
-
         return LocusData(
             proteins=self.translations[mask],
             name=self.genome,
@@ -641,7 +676,7 @@ class SerotypingResult:
             pieces=self.locus_pieces,
             gene_ctg_indices=self.gene_hits.t_indices[mask],
             gene_states=self.gene_states[mask],
-            gene_descriptions=descriptions,
+            gene_descriptions=self.gene_hits.product_descriptions[mask],
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -651,22 +686,26 @@ class SerotypingResult:
             dict[str, Any]: Lightweight dictionary containing primitive types, lists, and nested dictionaries.
         """
         return {
-            "kaptive_version": self.kaptive_version,
-            "database_name": self.database_name,
-            "database_version": self.database_version,
-            "database_organism": self.database_organism,
+            "kaptive_version": self.kaptive_version.decode("utf-8"),
+            "database_name": self.database_name.decode("utf-8"),
+            "database_version": self.database_version.decode("utf-8"),
+            "database_organism": self.database_organism.decode("utf-8"),
             "database_taxon": self.database_taxon,
-            "genome": self.genome,
+            "genome": self.genome.decode("utf-8"),
             "best_locus_idx": self.best_locus_idx,
-            "best_locus_name": self.best_locus_name,
+            "best_locus_name": self.best_locus_name.decode("utf-8"),
             "best_locus_score": self.best_locus_score,
             "best_locus_completeness": self.best_locus_completeness,
             "length_discrepancy": self.length_discrepancy,
             "percent_identity": self.percent_identity,
             "percent_coverage": self.percent_coverage,
-            "phenotype": self.phenotype,
+            "phenotype": self.phenotype.decode("utf-8"),
             "typeable": self.typeable,
-            "missing_expected_genes": self.missing_expected_genes,
+            "missing_expected_genes": (
+                np.strings.decode(self.missing_expected_genes, "utf-8").tolist()
+                if len(self.missing_expected_genes) > 0
+                else []
+            ),
             "expected_gene_count": self.expected_gene_count,
             "problems": self.problems,
             "locus_pieces": self.locus_pieces.to_dict(),

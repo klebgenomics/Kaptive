@@ -316,7 +316,19 @@ class Sequences(RaggedArrayContainer["SeqRecord"]):
             return SeqRecord(self.ids[item_idx], self.seqs[offset_val : offset_val + length_val])
 
         if isinstance(item, slice):
-            indices = np.arange(len(self))[item]
+            start, stop, step = item.indices(len(self))
+            if step == 1:
+                if stop <= start:
+                    return self.empty()
+                byte_start = int(self.offsets[start])
+                byte_end = int(self.offsets[stop - 1] + self.lengths[stop - 1])
+                return Sequences(
+                    self.ids[start:stop],
+                    self.seqs[byte_start:byte_end],
+                    self.offsets[start:stop] - byte_start,
+                    self.lengths[start:stop],
+                )
+            indices = np.arange(start, stop, step, dtype=np.int32)
         else:
             indices = np.asarray(item)
             if indices.dtype == bool:
