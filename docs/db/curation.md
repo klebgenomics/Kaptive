@@ -275,22 +275,56 @@ Setting up your database is easy, just:
 
 Kaptive automatically validates every supported database without requiring curators to write Python test code.
 
-### Curated Genome Regression Table (`tests/test.tsv`)
+### :lucide-table: Curated Genome Regression Table (`tests/test.tsv`)
 
-Curators can supply a tab-separated `tests/test.tsv` (or root `test.tsv`) in their database repository using the **exact 22-column TSV output emitted by `kaptive type`** ([`KaptiveRow`][kaptive.serotyping.io.KaptiveRow]), plus an optional trailing `Notes` column. Every biological and identifying column (`Database name`, `Assembly`, and all 18 serotyping call and gene-detail columns from `Best match locus` through `Extra genes, details`) is compared directly so any subtle change in locus calls, phenotype rules, truncations, coverages, or outside hits is immediately flagged:
+Curators can supply a tab-separated `tests/test.tsv` (or root `test.tsv`) in their database repository using the **exact 22-column TSV output emitted by `kaptive type`** ([`KaptiveRow`][kaptive.serotyping.io.KaptiveRow]), plus an optional trailing `Notes` column (and optional `sha256` column). Every biological and identifying column (`Database name`, `Assembly`, and all 18 serotyping call and gene-detail columns from `Best match locus` through `Extra genes, details`) is compared directly so any subtle change in locus calls, phenotype rules, truncations, coverages, or outside hits is immediately flagged.
 
-```bash
-kaptive type kpsc_k tests/genomes/*.fna.gz -o tests/test.tsv
-kaptive type kpsc_o tests/genomes/*.fna.gz | tail -n +2 >> tests/test.tsv
-```
+!!! note
+    Name the file `tests/test.tsv` (singular `test.tsv`, not `tests.tsv`). `Kaptive version` and `Database version` can be left untouched—both columns are retained for provenance and ignored automatically during test comparison so software or database SemVer bumps never break tests.
 
-- **Genome resolution (`Assembly` column):**
-  - **Versioned NCBI accessions** (`GCF_...` / `GCA_...`, e.g. `GCA_003130915.1`): downloaded on demand via the NCBI Datasets v2 API and cached locally in `~/.kaptive/genomes/{accession}.fna.gz`.
-  - **Repository FASTAs** (`tests/genomes/<Assembly>.fna.gz` or `tests/<Assembly>.fna.gz`): resolved automatically from the `Assembly` stem emitted by `kaptive type` — no manual path editing required.
-- **Version provenance:** `Kaptive version` and `Database version` remain in `tests/test.tsv` as baseline provenance but are ignored during test comparison so routine software or database SemVer bumps do not break tests.
-- **Local pre-push validation:** Curators can validate local `.gbk`/`.toml` edits and `tests/test.tsv` before pushing with `pytest tests --integration --all-loci --db-repo /path/to/db-repo` from a local Kaptive checkout.
+??? example "Option 1: Creating `tests/test.tsv` from an Existing Kaptive TSV"
 
-### Leave-One-Locus-Out (LOLO) Sister Sub-Loci (`[lolo_allowlist]`)
+    Because `tests/test.tsv` uses Kaptive's native TSV schema without renaming any headers, you can build it directly from any existing `kaptive_results.tsv`:
+
+    1. **Filter to sentinel rows:** Open your Kaptive `.tsv` in Excel, Google Sheets, R, or the terminal and keep the header row plus the sentinel assemblies you want to lock in:
+
+        ```bash
+        mkdir -p tests
+        awk -F'\t' 'NR==1 || $4 ~ /^(GCA_003130915\.1|NK_H14_057)$/' kaptive_results.tsv > tests/test.tsv
+        ```
+
+    2. **(Optional) Add a `Notes` column:** Append a 23rd tab-separated column named `Notes` on the right to record why each row is included (e.g. `KL22 atr12 truncation -> K37`), then export/save as tab-separated `.tsv`.
+
+??? example "Option 2: Generating `tests/test.tsv` Directly with `kaptive type`"
+
+    Point `kaptive type` directly at your local `.gbk` file (or installed database keyword) and test assemblies:
+
+    ```bash
+    mkdir -p tests
+    kaptive type kpsc_k tests/genomes/*.fna.gz -o tests/test.tsv # (1)!
+    kaptive type kpsc_o tests/genomes/*.fna.gz | tail -n +2 >> tests/test.tsv # (2)!
+    ```
+
+    1. Generate `tests/test.tsv` (including the 22-column header) for a single database, or pass a local GenBank path such as `Database_Name.gbk` while curating.
+    2. For multi-database repositories, pipe additional `kaptive type` runs through `tail -n +2` to append rows without repeating the header line.
+
+#### How Kaptive Resolves Test Assemblies (`Assembly` Column, Col 4)
+
+Each row's `Assembly` value (column 4) must match one of two sources:
+
+- **Public GenBank / RefSeq accessions (recommended — zero FASTAs in Git):** Set `Assembly` to the bare versioned accession (`GCA_...` or `GCF_...`, e.g. `GCA_003130915.1`). If you ran `kaptive type` on an NCBI download named `GCA_003130915.1_ASM313091v1_genomic.fna.gz`, either rename the input file to `GCA_003130915.1.fna.gz` beforehand or trim `_ASM313091v1_genomic` from the `Assembly` column so CI can fetch and cache `{accession}.fna.gz` automatically from the NCBI Datasets v2 API.
+- **Repository FASTAs (custom or unpublished assemblies):** Commit `gzip -9` compressed assemblies at `tests/genomes/<Assembly>.fna.gz` (e.g. `tests/genomes/NK_H14_057.fna.gz` for `Assembly = NK_H14_057`). Kaptive resolves `<Assembly>.fna.gz` (as well as `.fasta.gz`, `.fa.gz`, plain FASTA, `.bz2`, and `.xz`) automatically under `tests/genomes/` or `tests/`.
+
+#### Validating & Committing `tests/test.tsv`
+
+- **Commit without bumping database versions:** Prefix test-only commits with `test:` (e.g. `git commit -m "test: add Stage-3 curated test.tsv"`). Pushing or opening a Pull Request runs the validation job in `database_cicd.yml` without triggering an automated `.toml` SemVer bump.
+- **Local pre-push check (optional):** Validate local `.gbk`/`.toml` edits and `tests/test.tsv` from a local Kaptive checkout:
+
+    ```bash
+    pytest tests --integration --db-repo /path/to/your-db-repo
+    ```
+
+### :lucide-shield-check: Leave-One-Locus-Out (LOLO) Sister Sub-Loci (`[lolo_allowlist]`)
 
 During automated validation, Kaptive runs single-pass **Leave-One-Locus-Out (LOLO)** cross-validation on each reference locus: first verifying that the unmasked database calls the locus itself at `100%` completeness (`typeable = True`, with zero `-`, `?`, or `*` structural problems; `+` intergenic hits are permitted), and then masking that locus out of the alignment table. Two loci are flagged as overlapping (emitting a curation warning by default, or failing when `--strict-lolo` is passed) if holding one out yields a `typeable = True` call on another locus at `100%` completeness with **all expected inside genes at or above `id_threshold`**—catching both allelic duplicates and truncation-variant (`!`) locus pairs that should instead be modeled via `[phenotype_logic]` `inactive_genes`.
 
