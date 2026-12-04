@@ -1,14 +1,31 @@
 import os
 import sys
 
-from kaptive.cli import Cli
-
-# Disable colors for markdown generation
+# Disable ANSI colors before importing kaptive.cli (which evaluates Colors.ENABLED at import time)
 os.environ["NO_COLOR"] = "1"
 sys.argv[0] = "kaptive"
 
+from kaptive.cli import Cli, Command  # noqa: E402
 
-def generate_command_docs(cmd_class, output_path, category, icon) -> None:
+
+def _render_subcommands(subcommands: list[Command], heading_level: int = 3) -> str:
+    out = ""
+    hashes = "#" * heading_level
+    for subcmd in subcommands:
+        subcmd_name = subcmd.name
+        if subcmd.aliases:
+            subcmd_name += f" ({', '.join(subcmd.aliases)})"
+
+        out += f"{hashes} {subcmd_name}\n\n"
+        if subcmd.description:
+            out += f"{subcmd.description.strip()}\n\n"
+        out += f"```text\n{subcmd.parser.format_help().strip()}\n```\n\n"
+        if subcmd.subcommands:
+            out += _render_subcommands(subcmd.subcommands, heading_level=min(heading_level + 1, 6))
+    return out
+
+
+def generate_command_docs(cmd_class: type[Command], output_path: str, category: str, icon: str) -> None:
     cli = Cli()
     cmd = cmd_class()
     cli.add_command(cmd)
@@ -22,18 +39,11 @@ def generate_command_docs(cmd_class, output_path, category, icon) -> None:
 
     if cmd.subcommands:
         usage += "\n## Subcommands\n\n"
-        for subcmd in cmd.subcommands:
-            subcmd_name = subcmd.name
-            if subcmd.aliases:
-                subcmd_name += f" ({', '.join(subcmd.aliases)})"
+        usage += _render_subcommands(cmd.subcommands, heading_level=3)
 
-            usage += f"### {subcmd_name}\n\n"
-            if subcmd.description:
-                usage += f"{subcmd.description}\n\n"
-            usage += f"```text\n{subcmd.parser.format_help().strip()}\n```\n\n"
-
-    with open(output_path, "w") as doc:
-        doc.write(f"""---
+    with open(output_path, "w", encoding="utf-8") as doc:
+        doc.write(
+            f"""---
 title: {cmd_title}
 author: Tom Stanton
 comments: true
@@ -46,7 +56,8 @@ categories:
 {cmd.description}
 
 {usage.strip()}
-""")
+"""
+        )
 
 
 def main() -> None:

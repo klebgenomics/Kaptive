@@ -12,7 +12,6 @@ Classes:
     [`SerotypingResult`][kaptive.serotyping.models.SerotypingResult]: Complete immutable serotyping result record.
 """
 
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from enum import IntEnum, IntFlag, auto
 from typing import TYPE_CHECKING, Any, ClassVar, Self
@@ -20,7 +19,7 @@ from typing import TYPE_CHECKING, Any, ClassVar, Self
 import numpy as np
 import numpy.typing as npt
 
-from kaptive.core.collections import BatchedContainer
+from kaptive.core.collections import BatchedContainer, BatchIndex, freeze_bytes_array
 from kaptive.core.interval import Intervals
 from kaptive.core.seq import Sequences
 
@@ -56,7 +55,7 @@ class SerotypingProblem(IntFlag):
         UNEXPECTED_GENES (int): Unexpected genes from non-target loci present inside locus boundary (Symbol: `+`).
         MISSING_GENES (int): Expected genes from target locus missing inside locus boundary (Symbol: `-`).
         NOVEL_GENES (int): Genes inside locus boundary falling below identity threshold (Symbol: `*`).
-        TRUNCATED_GENES (int): Genes inside locus boundary that are truncated or partial (Symbol: `!`).
+        TRUNCATED_GENES (int): Expected, extra, or in-locus genes that are truncated (Symbol: `!`).
         SYMBOLS (ClassVar[tuple[bytes, ...]]): Precomputed lookup table mapping integer bitflag combinations
             to symbol byte strings.
     """
@@ -94,7 +93,7 @@ SerotypingProblem.SYMBOLS = tuple(
 
 # Classes --------------------------------------------------------------------------------------------------------------
 @dataclass(slots=True, frozen=True)
-class GeneHits(BatchedContainer[Any, "GeneHits"]):
+class GeneHits(BatchedContainer):
     r"""A high-performance SoA container for classified gene alignments.
 
     Encapsulates parallel NumPy arrays and metadata tuples for gene alignments, enabling
@@ -103,11 +102,11 @@ class GeneHits(BatchedContainer[Any, "GeneHits"]):
 
     Attributes:
         gene_indices (npt.NDArray[np.int32]): Global database gene indices.
-        q_starts (npt.NDArray[np.int32]): Alignment start positions on query contigs (0-indexed).
-        q_ends (npt.NDArray[np.int32]): Alignment end positions on query contigs (0-indexed).
+        q_starts (npt.NDArray[np.int32]): Alignment start positions on database reference genes (0-indexed).
+        q_ends (npt.NDArray[np.int32]): Alignment end positions on database reference genes (0-indexed).
         t_indices (npt.NDArray[np.uint32]): Target contig indices in genome assembly.
-        t_starts (npt.NDArray[np.int32]): Alignment start positions on database reference genes.
-        t_ends (npt.NDArray[np.int32]): Alignment end positions on database reference genes.
+        t_starts (npt.NDArray[np.int32]): Alignment start positions on target assembly contigs (0-indexed).
+        t_ends (npt.NDArray[np.int32]): Alignment end positions on target assembly contigs (0-indexed).
         strands (npt.NDArray[np.int8]): Alignment strand orientations (+1 or -1).
         is_expected (npt.NDArray[np.bool_]): Boolean mask indicating expected locus genes.
         is_inside (npt.NDArray[np.bool_]): Boolean mask indicating hits within locus boundaries.
@@ -116,7 +115,8 @@ class GeneHits(BatchedContainer[Any, "GeneHits"]):
         expected_strands (npt.NDArray[np.int8]): Expected strand orientations (+1 or -1).
         gene_ids (npt.NDArray[np.bytes_]): 1D byte string array (`S32`) of gene identifier strings.
         cluster_names (npt.NDArray[np.bytes_]): 1D byte string array (`S10`) of gene cluster or family names.
-        product_descriptions (npt.NDArray[np.bytes_]): 1D byte string array (`S64`) of functional gene product annotations.
+        product_descriptions (npt.NDArray[np.bytes_]): 1D byte string array (`S64`) of functional gene
+            product annotations.
         coverages (npt.NDArray[np.float32]): Gene alignment coverage proportions.
     """
 
@@ -138,26 +138,13 @@ class GeneHits(BatchedContainer[Any, "GeneHits"]):
     coverages: npt.NDArray[np.float32]
 
     def __post_init__(self) -> None:
-        for field_name, dtype in (
-            ("gene_ids", "S32"),
-            ("cluster_names", "S10"),
-            ("product_descriptions", "S64"),
-        ):
-            val = getattr(self, field_name)
-            if not isinstance(val, np.ndarray) or val.dtype.kind not in ("S", "a"):
-                if isinstance(val, np.ndarray) and val.dtype.kind == "U":
-                    encoded = [x.encode("utf-8") for x in val.flat]
-                    arr = np.array(encoded, dtype=dtype).reshape(val.shape)
-                elif isinstance(val, (list, tuple)):
-                    encoded = [x.encode("utf-8") if isinstance(x, str) else x for x in val]
-                    arr = np.array(encoded, dtype=dtype)
-                else:
-                    arr = np.asarray(val, dtype=dtype)
-                object.__setattr__(self, field_name, arr)
+        r"""Normalize byte metadata fields into read-only `np.bytes_` arrays."""
+        for field_name in ("gene_ids", "cluster_names", "product_descriptions"):
+            object.__setattr__(self, field_name, freeze_bytes_array(getattr(self, field_name)))
 
     @classmethod
-    def empty(cls) -> "GeneHits":
-        r"""Create an empty `GeneHits` container with zero-length arrays and empty tuples.
+    def empty(cls) -> Self:
+        r"""Create an empty `GeneHits` container with zero-length arrays.
 
         Returns:
             GeneHits: An empty [`GeneHits`][kaptive.serotyping.models.GeneHits] instance.
@@ -175,42 +162,10 @@ class GeneHits(BatchedContainer[Any, "GeneHits"]):
             np.empty(0, dtype=bool),
             np.empty(0, dtype=np.int32),
             np.empty(0, dtype=np.int8),
-            np.empty(0, dtype="S32"),
-            np.empty(0, dtype="S10"),
-            np.empty(0, dtype="S64"),
+            np.empty(0, dtype="S1"),
+            np.empty(0, dtype="S1"),
+            np.empty(0, dtype="S1"),
             np.empty(0, dtype=np.float32),
-        )
-
-    @classmethod
-    def concat(cls, batches: Iterable[Self]) -> Self:  # type: ignore
-        r"""Concatenate multiple `GeneHits` batches into a single container.
-
-        Args:
-            batches (Iterable[GeneHits]): An iterable of [`GeneHits`][kaptive.serotyping.models.GeneHits] instances.
-
-        Returns:
-            GeneHits: Combined [`GeneHits`][kaptive.serotyping.models.GeneHits] container.
-        """
-        batches_list = list(batches)
-        if not batches_list:
-            return cls.empty()  # type: ignore
-        return cls(
-            gene_indices=np.concatenate([b.gene_indices for b in batches_list]),
-            q_starts=np.concatenate([b.q_starts for b in batches_list]),
-            q_ends=np.concatenate([b.q_ends for b in batches_list]),
-            t_indices=np.concatenate([b.t_indices for b in batches_list]),
-            t_starts=np.concatenate([b.t_starts for b in batches_list]),
-            t_ends=np.concatenate([b.t_ends for b in batches_list]),
-            strands=np.concatenate([b.strands for b in batches_list]),
-            is_expected=np.concatenate([b.is_expected for b in batches_list]),
-            is_inside=np.concatenate([b.is_inside for b in batches_list]),
-            is_extra=np.concatenate([b.is_extra for b in batches_list]),
-            expected_positions=np.concatenate([b.expected_positions for b in batches_list]),
-            expected_strands=np.concatenate([b.expected_strands for b in batches_list]),
-            gene_ids=np.concatenate([b.gene_ids for b in batches_list]),
-            cluster_names=np.concatenate([b.cluster_names for b in batches_list]),
-            product_descriptions=np.concatenate([b.product_descriptions for b in batches_list]),
-            coverages=np.concatenate([b.coverages for b in batches_list]),
         )
 
     def __len__(self) -> int:
@@ -221,7 +176,7 @@ class GeneHits(BatchedContainer[Any, "GeneHits"]):
         """
         return len(self.gene_indices)
 
-    def __getitem__(self, item: Any) -> "GeneHits":
+    def __getitem__(self, item: BatchIndex) -> "GeneHits":
         r"""Slice or boolean-mask all parallel array fields simultaneously.
 
         Args:
@@ -259,36 +214,8 @@ class GeneHits(BatchedContainer[Any, "GeneHits"]):
         return (-self.q_starts) % 3
 
     @property
-    def query_lengths(self) -> npt.NDArray[np.int32]:
-        r"""Calculate alignment spans on query assembly contigs.
-
-        Returns:
-            npt.NDArray[np.int32]: Alignment spans calculated as `q_ends - q_starts`.
-        """
-        return self.q_ends - self.q_starts
-
-    @property
-    def target_lengths(self) -> npt.NDArray[np.int32]:
-        r"""Calculate alignment spans on database target references.
-
-        Returns:
-            npt.NDArray[np.int32]: Alignment spans calculated as `t_ends - t_starts`.
-        """
-        return self.t_ends - self.t_starts
-
-    @property
-    def q_intervals(self) -> Intervals:
-        r"""Construct query genomic intervals container.
-
-        Returns:
-            Intervals: An [`Intervals`][kaptive.core.interval.Intervals] object wrapper for `q_starts`, `q_ends`,
-                and `strands`.
-        """
-        return Intervals(self.q_starts, self.q_ends, self.strands)
-
-    @property
     def t_intervals(self) -> Intervals:
-        r"""Construct database target intervals container.
+        r"""Construct target assembly contig intervals container.
 
         Returns:
             Intervals: An [`Intervals`][kaptive.core.interval.Intervals] object wrapper for `t_starts`, `t_ends`,
@@ -306,15 +233,6 @@ class GeneHits(BatchedContainer[Any, "GeneHits"]):
         Returns:
             GeneHits: Reconstructed [`GeneHits`][kaptive.serotyping.models.GeneHits] instance.
         """
-
-        def _to_bytes_array(val: Any, dtype: str) -> npt.NDArray[np.bytes_]:
-            if val is None or len(val) == 0:
-                return np.empty(0, dtype=dtype)
-            if isinstance(val, np.ndarray) and val.dtype.kind in ("S", "a"):
-                return val.astype(dtype)
-            encoded = [x.encode("utf-8") if isinstance(x, str) else x for x in val]
-            return np.array(encoded, dtype=dtype)
-
         return cls(
             gene_indices=np.array(data["gene_indices"], dtype=np.int32),
             q_starts=np.array(data["q_starts"], dtype=np.int32),
@@ -328,9 +246,9 @@ class GeneHits(BatchedContainer[Any, "GeneHits"]):
             is_extra=np.array(data["is_extra"], dtype=bool),
             expected_positions=np.array(data.get("expected_positions", []), dtype=np.int32),
             expected_strands=np.array(data.get("expected_strands", []), dtype=np.int8),
-            gene_ids=_to_bytes_array(data.get("gene_ids", []), "S32"),
-            cluster_names=_to_bytes_array(data.get("cluster_names", []), "S10"),
-            product_descriptions=_to_bytes_array(data.get("product_descriptions", []), "S64"),
+            gene_ids=data.get("gene_ids", []),
+            cluster_names=data.get("cluster_names", []),
+            product_descriptions=data.get("product_descriptions", []),
             coverages=np.array(data.get("coverages", []), dtype=np.float32),
         )
 
@@ -358,14 +276,18 @@ class GeneHits(BatchedContainer[Any, "GeneHits"]):
                 "coverages",
             )
         }
-        d["gene_ids"] = np.char.decode(self.gene_ids, "utf-8").tolist()
-        d["cluster_names"] = np.char.decode(self.cluster_names, "utf-8").tolist()
-        d["product_descriptions"] = np.char.decode(self.product_descriptions, "utf-8").tolist()
+        d["gene_ids"] = np.strings.decode(self.gene_ids, "utf-8").tolist() if len(self.gene_ids) > 0 else []
+        d["cluster_names"] = (
+            np.strings.decode(self.cluster_names, "utf-8").tolist() if len(self.cluster_names) > 0 else []
+        )
+        d["product_descriptions"] = (
+            np.strings.decode(self.product_descriptions, "utf-8").tolist() if len(self.product_descriptions) > 0 else []
+        )
         return d
 
 
 @dataclass(slots=True, frozen=True)
-class LocusPieces(BatchedContainer[Any, "LocusPieces"]):
+class LocusPieces(BatchedContainer):
     r"""A high-performance SoA container for bounding coordinates of locus fragments.
 
     Stores contig indices, coordinate spans, and strand directions for locus pieces when a locus
@@ -392,7 +314,7 @@ class LocusPieces(BatchedContainer[Any, "LocusPieces"]):
         """
         return len(self.ctg_indices)
 
-    def __getitem__(self, item: int | slice | npt.NDArray[Any] | list[int]) -> "Any | LocusPieces":
+    def __getitem__(self, item: BatchIndex) -> "LocusPieces":
         r"""Slice or array-mask all parallel fields of locus pieces simultaneously.
 
         Args:
@@ -413,29 +335,64 @@ class LocusPieces(BatchedContainer[Any, "LocusPieces"]):
             strands=self.strands[item],
         )
 
-    @classmethod
-    def concat(cls, batches: Iterable[Self]) -> Self:  # type: ignore
-        r"""Concatenate multiple `LocusPieces` batches into a single container.
+    def arrange_intervals(
+        self,
+        intervals: Intervals,
+        ctg_indices: npt.NDArray[np.uint32] | None = None,
+        gap: int = 500,
+    ) -> tuple[Intervals, npt.NDArray[np.int32], npt.NDArray[np.int32]]:
+        r"""Assign `intervals` to locus pieces by maximum overlap and arrange into 1D layout coordinates.
 
         Args:
-            batches (Iterable[LocusPieces]): An iterable of
-                [`LocusPieces`][kaptive.serotyping.models.LocusPieces] instances.
+            intervals (Intervals): Genomic intervals on assembly contigs.
+            ctg_indices (npt.NDArray[np.uint32] | None): Optional contig index per interval.
+            gap (int): Base-pair gap inserted between adjacent pieces. Defaults to `500`.
 
         Returns:
-            LocusPieces: Combined [`LocusPieces`][kaptive.serotyping.models.LocusPieces] container.
+            tuple[Intervals, npt.NDArray[np.int32], npt.NDArray[np.int32]]: `(arranged_intervals,
+            piece_plot_starts, piece_plot_ends)` in 1D layout space.
         """
-        batches_list = list(batches)
-        if not batches_list:
-            return cls.empty()  # type: ignore
-        return cls(
-            ctg_indices=np.concatenate([b.ctg_indices for b in batches_list]),
-            starts=np.concatenate([b.starts for b in batches_list]),
-            ends=np.concatenate([b.ends for b in batches_list]),
-            strands=np.concatenate([b.strands for b in batches_list]),
+        n_pieces = len(self)
+        if n_pieces == 0:
+            empty_i32 = np.empty(0, dtype=np.int32)
+            arranged = intervals.shift(-int(np.min(intervals.starts))) if len(intervals) > 0 else intervals
+            return arranged, empty_i32, empty_i32
+
+        lengths = self.ends - self.starts
+        piece_plot_starts = np.zeros(n_pieces, dtype=np.int32)
+        if n_pieces > 1:
+            np.cumsum(lengths[:-1] + gap, dtype=np.int32, out=piece_plot_starts[1:])
+        piece_plot_ends = piece_plot_starts + lengths
+
+        n_iv = len(intervals)
+        if n_iv == 0:
+            return intervals, piece_plot_starts, piece_plot_ends
+
+        piece_indices = np.zeros(n_iv, dtype=np.int32)
+        max_overlaps = np.full(n_iv, -1, dtype=np.int32)
+        for i in range(n_pieces):
+            overlaps = np.maximum(
+                0,
+                np.minimum(intervals.ends, self.ends[i]) - np.maximum(intervals.starts, self.starts[i]),
+            )
+            valid = (ctg_indices == self.ctg_indices[i]) if ctg_indices is not None else np.ones(n_iv, dtype=bool)
+            better = valid & (overlaps > max_overlaps)
+            piece_indices[better] = i
+            max_overlaps[better] = overlaps[better]
+
+        order = np.arange(n_pieces, dtype=np.int32)
+        arranged = intervals.arrange(
+            piece_indices,
+            order,
+            self.starts,
+            self.ends,
+            self.strands,
+            gap=gap,
         )
+        return arranged, piece_plot_starts, piece_plot_ends
 
     @classmethod
-    def empty(cls) -> "LocusPieces":
+    def empty(cls) -> Self:
         r"""Create an empty `LocusPieces` container with zero-length arrays.
 
         Returns:
@@ -484,14 +441,14 @@ class SerotypingResult:
     and sequence objects ([`Sequences`][kaptive.core.seq.Sequences]) for downstream processing.
 
     Attributes:
-        kaptive_version (str): Version of Kaptive software that produced result.
-        database_name (str): Name of target locus reference database.
-        database_version (str): Version tag of reference database.
-        database_organism (str): Target organism description in database.
+        kaptive_version (bytes): UTF-8 byte version of Kaptive software that produced result.
+        database_name (bytes): UTF-8 byte name of target locus reference database.
+        database_version (bytes): UTF-8 byte version tag of reference database.
+        database_organism (bytes): UTF-8 byte target organism description in database.
         database_taxon (int): NCBI taxonomy ID of database.
-        genome (str): Sample genome assembly identifier or filename.
+        genome (bytes): UTF-8 byte sample genome assembly identifier or filename.
         best_locus_idx (int): Index of best-matching locus in database.
-        best_locus_name (str): Identifier name of best-matching locus.
+        best_locus_name (bytes): UTF-8 byte identifier name of best-matching locus.
         best_locus_score (float): Alignment score for best-matching locus.
         best_locus_completeness (float): Proportion of expected genes found in locus (0.0 to 1.0).
         locus_pieces (LocusPieces): Locus piece bounding coordinates container.
@@ -505,19 +462,20 @@ class SerotypingResult:
         percent_identity (float): Overall nucleotide identity percentage across locus.
         percent_coverage (float): Overall reference coverage percentage.
         protein_identities (npt.NDArray[np.float32]): Per-gene protein identity percentages.
-        phenotype (str): Inferred serotype phenotype description.
+        phenotype (bytes): UTF-8 byte inferred serotype phenotype description.
         typeable (bool): Flag indicating if confidence criteria for serotype call were met.
-        missing_expected_genes (tuple[str, ...]): Identifiers of missing expected locus genes.
+        missing_expected_genes (npt.NDArray[np.bytes_]): 1D byte string array of missing expected locus gene IDs.
+        expected_gene_count (int): Invariant total count of expected genes in the best-matching reference locus.
     """
 
-    kaptive_version: str
-    database_name: str
-    database_version: str
-    database_organism: str
+    kaptive_version: bytes
+    database_name: bytes
+    database_version: bytes
+    database_organism: bytes
     database_taxon: int
-    genome: str
+    genome: bytes
     best_locus_idx: int
-    best_locus_name: str
+    best_locus_name: bytes
     best_locus_score: float
     best_locus_completeness: float  # Proportion of genes found
     locus_pieces: LocusPieces
@@ -530,28 +488,52 @@ class SerotypingResult:
     percent_identity: float
     percent_coverage: float
     protein_identities: npt.NDArray[np.float32]
-    phenotype: str
+    phenotype: bytes
     typeable: bool
-    missing_expected_genes: tuple[str, ...]
+    missing_expected_genes: npt.NDArray[np.bytes_]
+    expected_gene_count: int = -1
     problems: SerotypingProblem = field(init=False)
 
     def __post_init__(self) -> None:
+        r"""Normalize byte fields, compute `expected_gene_count` fallback, and assign quality bitflags (`problems`)."""
+        for scalar_attr in (
+            "kaptive_version",
+            "database_name",
+            "database_version",
+            "database_organism",
+            "genome",
+            "best_locus_name",
+            "phenotype",
+        ):
+            val = getattr(self, scalar_attr)
+            if isinstance(val, str):
+                object.__setattr__(self, scalar_attr, val.encode("utf-8"))
+            elif not isinstance(val, bytes):
+                object.__setattr__(self, scalar_attr, bytes(val))
+
+        object.__setattr__(self, "missing_expected_genes", freeze_bytes_array(self.missing_expected_genes))
+
+        if self.expected_gene_count < 0:
+            found_exp = np.unique(self.gene_hits.gene_indices[self.gene_hits.is_expected])
+            inferred_total = len(found_exp) + len(self.missing_expected_genes)
+            object.__setattr__(self, "expected_gene_count", inferred_total)
+
         p = SerotypingProblem.NONE
         if len(self.locus_pieces) > 1:
             p |= SerotypingProblem.FRAGMENTED
         # Unexpected genes from other loci (not expected and not an allowed extra gene)
         if np.any(self.gene_hits.is_inside & ~self.gene_hits.is_expected & ~self.gene_hits.is_extra):
             p |= SerotypingProblem.UNEXPECTED_GENES
-        # Missing genes: Overall completeness is not 100%, or expected genes are found but outside the locus boundary
-        if self.best_locus_completeness < 1.0 or np.any(~self.gene_hits.is_inside & self.gene_hits.is_expected):
+        # Missing genes: locus completeness inside the reconstructed boundary is below 100%
+        if self.best_locus_completeness < 1.0:
             p |= SerotypingProblem.MISSING_GENES
-        # Novel genes: inside boundary but below identity threshold
-        if np.any(self.gene_hits.is_inside & (self.gene_states == GeneState.NOVEL.value)):
+        # Novel genes: expected genes inside boundary falling below identity threshold (v3.0.0b6 parity)
+        if np.any(self.gene_hits.is_inside & self.gene_hits.is_expected & (self.gene_states == GeneState.NOVEL.value)):
             p |= SerotypingProblem.NOVEL_GENES
-        # Truncated genes: inside boundary but partial or truncated
+        # Truncated genes: expected, extra, or inside boundary and truncated (excluding contig-edge partials)
         if np.any(
-            self.gene_hits.is_inside
-            & ((self.gene_states == GeneState.TRUNCATED.value) | (self.gene_states == GeneState.PARTIAL.value))
+            (self.gene_hits.is_inside | self.gene_hits.is_expected | self.gene_hits.is_extra)
+            & (self.gene_states == GeneState.TRUNCATED.value)
         ):
             p |= SerotypingProblem.TRUNCATED_GENES
 
@@ -586,7 +568,8 @@ class SerotypingResult:
             percent_coverage=data["percent_coverage"],
             phenotype=data["phenotype"],
             typeable=data["typeable"],
-            missing_expected_genes=tuple(data.get("missing_expected_genes", [])),
+            missing_expected_genes=data.get("missing_expected_genes", []),
+            expected_gene_count=int(data.get("expected_gene_count", -1)),
             locus_seqs=Sequences.from_dict(data["locus_seqs"]),
             gene_seqs=Sequences.from_dict(data["gene_seqs"]),
             translations=Sequences.from_dict(data["translations"]),
@@ -605,19 +588,14 @@ class SerotypingResult:
         from kaptive.compare import LocusData
 
         mask = self.gene_hits.is_inside & ~self.gene_hits.is_extra
-        descriptions = np.asarray(
-            np.char.decode(self.gene_hits.product_descriptions[mask], "utf-8"),
-            dtype=object,
-        )
-
         return LocusData(
-            proteins=self.translations[mask],  # type: ignore
+            proteins=self.translations[mask],
             name=self.genome,
-            backbone=self.gene_hits.t_intervals[mask],  # type: ignore
+            backbone=self.gene_hits.t_intervals[mask],
             pieces=self.locus_pieces,
             gene_ctg_indices=self.gene_hits.t_indices[mask],
             gene_states=self.gene_states[mask],
-            gene_descriptions=descriptions,
+            gene_descriptions=self.gene_hits.product_descriptions[mask],
         )
 
     def to_dict(self) -> dict[str, Any]:
@@ -627,22 +605,27 @@ class SerotypingResult:
             dict[str, Any]: Lightweight dictionary containing primitive types, lists, and nested dictionaries.
         """
         return {
-            "kaptive_version": self.kaptive_version,
-            "database_name": self.database_name,
-            "database_version": self.database_version,
-            "database_organism": self.database_organism,
+            "kaptive_version": self.kaptive_version.decode("utf-8"),
+            "database_name": self.database_name.decode("utf-8"),
+            "database_version": self.database_version.decode("utf-8"),
+            "database_organism": self.database_organism.decode("utf-8"),
             "database_taxon": self.database_taxon,
-            "genome": self.genome,
+            "genome": self.genome.decode("utf-8"),
             "best_locus_idx": self.best_locus_idx,
-            "best_locus_name": self.best_locus_name,
+            "best_locus_name": self.best_locus_name.decode("utf-8"),
             "best_locus_score": self.best_locus_score,
             "best_locus_completeness": self.best_locus_completeness,
             "length_discrepancy": self.length_discrepancy,
             "percent_identity": self.percent_identity,
             "percent_coverage": self.percent_coverage,
-            "phenotype": self.phenotype,
+            "phenotype": self.phenotype.decode("utf-8"),
             "typeable": self.typeable,
-            "missing_expected_genes": self.missing_expected_genes,
+            "missing_expected_genes": (
+                np.strings.decode(self.missing_expected_genes, "utf-8").tolist()
+                if len(self.missing_expected_genes) > 0
+                else []
+            ),
+            "expected_gene_count": self.expected_gene_count,
             "problems": self.problems,
             "locus_pieces": self.locus_pieces.to_dict(),
             "gene_hits": self.gene_hits.to_dict(),

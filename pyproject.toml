@@ -3,7 +3,7 @@ name = "kaptive"
 authors = [{ name = "Tom Stanton", email = "tomdstanton@gmail.com" }]
 description = "The tool for _in silico_ serotyping"
 readme = { file = "README.md", content-type = "text/markdown" }
-requires-python = ">=3.11"
+requires-python = ">=3.12"
 dynamic = ["version"]
 keywords = ["bioinformatics", "genomics", "serotyping", "microbiology"]
 license = { file = "LICENSE" }
@@ -16,7 +16,6 @@ classifiers = [
     "Programming Language :: Python :: Implementation :: CPython",
     "Programming Language :: Python",
     "Programming Language :: Python :: 3",
-    "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
@@ -27,27 +26,43 @@ classifiers = [
 dependencies = [
     "numpy>=2.4",
     "numba>=0.62",
-    "rammappy>=0.1.3",
+    "rammappy>=0.3.0",
     "gb-io>=0.4",
 ]
 
 [project.optional-dependencies]
 plot = ["plotly"]
 json = ["orjson"]
-bgc = ["pyfgs"]
-train = ["scikit-learn"]
-all = ["kaptive[plot,json,bgc,train]"]
+all = ["kaptive[plot,json]"]
 
 [dependency-groups]
 docs = [
-    "kaptive[plot,json]",
+    "kaptive[all]",
     "zensical",
     "mkdocstrings[python]",
-    "deepl>=1.20",
+]
+test = [
+    "kaptive[all]",
+    "pytest",
+    "pytest-testmon",
+    "pytest-xdist",
+    "pytest-cov",
+    "hypothesis",
+]
+typing = [
+    "kaptive[all]",
+    "ty",
+]
+lint = [
+    "kaptive[all]",
+    "ruff",
+    "prek",
 ]
 dev = [
-    "kaptive[all]",
     { include-group = "docs" },
+    { include-group = "test" },
+    { include-group = "typing" },
+    { include-group = "lint" },
 ]
 
 [project.urls]
@@ -55,7 +70,7 @@ Homepage = "https://klebgenomics.github.io/Kaptive/"
 Repository = "https://github.com/klebgenomics/Kaptive"
 Documentation = "https://klebgenomics.github.io/Kaptive/"
 "Bug Tracker" = "https://github.com/klebgenomics/Kaptive/issues"
-Changelog = "https://github.com/klebgenomics/Kaptive/blob/master/CHANGELOG.md"
+Changelog = "https://github.com/klebgenomics/Kaptive/blob/HEAD/CHANGELOG.md"
 
 [project.scripts]
 kaptive = "kaptive.cli:main"
@@ -67,47 +82,44 @@ requires = ["hatchling", "hatch-vcs"]
 [tool.hatch.version]
 source = "vcs"
 
-[tool.hatch.build.hooks.vcs]
-version-file = "src/kaptive/_version.py"
-
 [tool.hatch.build.targets.wheel]
 packages = ["src/kaptive"]
 
 [tool.ruff]
 line-length = 120
-exclude = [".agents", ".git", ".venv", "__pycache__", "src/kaptive/_version.py"]
-target-version = "py311"
+src = ["src"]
+include = ["src/**/*.py", "src/**/*.pyi"]
+target-version = "py312"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "D"]
 extend-select = ["ANN", "PYI"]
+ignore = ["UP040", "UP047"]
 preview = true
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
-[tool.ruff.lint.per-file-ignores]
-"tests/*" = ["D", "ANN", "E501"]
-"scripts/*" = ["D", "ANN", "E501", "UP031"]
-"src/kaptive/db/cli.py" = ["D400"]
-"src/kaptive/serotyping/cli.py" = ["D400", "ANN401"]
-"src/kaptive/core/alignment.py" = ["D401"]
-"src/kaptive/db/core.py" = ["E501", "D401", "UP037"]
-"src/kaptive/compare.py" = ["E501", "ANN401"]
-"src/kaptive/plotting.py" = ["E501", "ANN401", "ANN202", "ANN001"]
-"src/kaptive/serotyping/models.py" = ["E501", "D105", "ANN401"]
-"src/kaptive/cli.py" = ["ANN401", "PYI036"]
-"src/kaptive/client.py" = ["ANN401"]
-"src/kaptive/core/genome.py" = ["ANN401", "PYI036"]
-"src/kaptive/core/interval.py" = ["ANN401"]
-"src/kaptive/core/kmers.py" = ["ANN401"]
-"src/kaptive/core/pairwise.py" = ["ANN401"]
-"src/kaptive/db/manager.py" = ["ANN202"]
-"src/kaptive/db/models.py" = ["ANN401"]
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
+
+[tool.ty.environment]
+python-version = "3.12"
+
+[tool.ty.src]
+include = ["src"]
 
 [tool.ty.rules]
 missing-type-argument = "error"
 possibly-unresolved-reference = "warn"
 
-[tool.karva.profile.default.coverage]
-branch = true
+[tool.pytest.ini_options]
+minversion = "8.0"
+pythonpath = ["."]
+testpaths = ["tests"]
+norecursedirs = [".venv", "dist", "build", "scripts", ".github", ".git", ".ruff_cache", ".hypothesis"]
+addopts = "-q --tb=short --show-capture=no -n auto --dist loadgroup"
+markers = [
+    "integration: integration tests across _KNOWN databases, LOLO cross-validation, and NCBI test.tsv genomes",
+]

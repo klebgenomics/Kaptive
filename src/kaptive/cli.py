@@ -6,16 +6,20 @@ parsers ([`HelpOnErrorParser`][kaptive.cli.HelpOnErrorParser]), the core applica
 ([`Cli`][kaptive.cli.Cli]), and the abstract command specification ([`Command`][kaptive.cli.Command]).
 """
 
+from __future__ import annotations
+
 import argparse
 import os
 import re
 import sys
 from abc import ABC
-from collections.abc import Iterable
-from pathlib import Path
-from typing import IO, Any, Self
+from collections.abc import Iterable, Iterator, Sized
+from types import TracebackType
+from typing import IO, Any, Literal, Never, Self, TypeVar, overload
 
 from kaptive import __version__
+
+_T = TypeVar("_T")
 
 
 # Classes --------------------------------------------------------------------------------------------------------------
@@ -78,7 +82,7 @@ class KaptiveHelpFormatter(argparse.RawTextHelpFormatter):
         self,
         usage: str | None,
         actions: Iterable[argparse.Action],
-        groups: Iterable[argparse._ArgumentGroup],
+        groups: Iterable[argparse._MutuallyExclusiveGroup],
         prefix: str | None,
     ) -> str:
         r"""Format usage syntax string with ANSI color highlights.
@@ -94,7 +98,7 @@ class KaptiveHelpFormatter(argparse.RawTextHelpFormatter):
         """
         # Filter out optional actions to cleanly generate the positional usage string
         positionals = [a for a in actions if not a.option_strings]
-        result = super()._format_usage(usage, positionals, groups, prefix)  # type: ignore
+        result = super()._format_usage(usage, positionals, groups, prefix)
 
         # Replace the subcommand set {add,install,...} with [subcommand]
         result = re.sub(r"\{[a-zA-Z0-9_,\.-]+\}", Colors.wrap("[subcommand]", Colors.BOLD_CYAN), result)
@@ -108,7 +112,8 @@ class KaptiveHelpFormatter(argparse.RawTextHelpFormatter):
                 colored_options = Colors.wrap("[options]", Colors.BOLD_CYAN)
                 result = result.replace(target, f"{target} {colored_options}", 1)
             # Colorize prefix
-            result = result.replace(actual_prefix, Colors.wrap(actual_prefix, Colors.BOLD_CYAN), 1)
+            if actual_prefix:
+                result = result.replace(actual_prefix, Colors.wrap(actual_prefix, Colors.BOLD_CYAN), 1)
 
         return result
 
@@ -147,7 +152,7 @@ class HelpOnErrorParser(argparse.ArgumentParser):
     `sys.stderr` when invalid arguments or choices are encountered, suggesting close matches.
     """
 
-    def error(self, message: str) -> None:  # type: ignore
+    def error(self, message: str) -> Never:
         r"""Print help text and error message before terminating CLI session.
 
         Args:
@@ -209,14 +214,12 @@ class Cli:
 
         # Rename the default options group for the root parser
         if hasattr(self.parser, "_optionals"):
-            self.parser._optionals.title = Colors.wrap("🌎 Global options", Colors.BOLD)
+            self.parser._optionals.title = "🌎 Global options"
 
-        self.subparsers = self.parser.add_subparsers(
-            title=Colors.wrap("💬 Commands", Colors.BOLD), dest="command", required=True
-        )
-        self._open_handles: list[IO] = []  # type: ignore
+        self.subparsers = self.parser.add_subparsers(title="💬 Commands", dest="command", required=True)
+        self._open_handles: list[IO[Any]] = []
 
-    def add_command(self, command: "Command") -> None:
+    def add_command(self, command: Command) -> None:
         r"""Build and attach top-level command to root CLI subparsers.
 
         Args:
@@ -232,22 +235,18 @@ class Cli:
             args (list[str] | None): Command line arguments to parse. Defaults to `sys.argv[1:]`.
 
         Raises:
-            SystemExit: If database error or web client error occurs during command execution.
+            SystemExit: If database error occurs during command execution.
         """
         parsed_args = self.parser.parse_args(args)
         self.verbose = getattr(parsed_args, "verbose", False)
 
-        if hasattr(parsed_args, "func"):
-            from kaptive.client import KaptiveWebClientError
-            from kaptive.db import DatabaseError
+        from kaptive.db import DatabaseError
 
-            try:
-                parsed_args.func(parsed_args)
-            except (DatabaseError, KaptiveWebClientError) as e:
-                print(f"❌ {e}", file=sys.stderr)
-                sys.exit(1)
-        else:
-            self.parser.print_help()
+        try:
+            parsed_args.func(parsed_args)
+        except DatabaseError as e:
+            print(f"❌ {e}", file=sys.stderr)
+            sys.exit(1)
 
     def __enter__(self) -> Self:
         r"""Enter context manager scope returning CLI instance.
@@ -261,7 +260,7 @@ class Cli:
         self,
         exc_type: type[BaseException] | None,
         exc_val: BaseException | None,
-        exc_tb: Any | None,
+        exc_tb: TracebackType | None,
     ) -> None:
         r"""Exit context manager scope and clean up allocated resources.
 
@@ -288,7 +287,7 @@ class Cli:
             print(f"📄 File not found: {exc_val}", file=sys.stderr)
             sys.exit(1)
 
-    def exit(self, msg: str, code: int = 1) -> None:
+    def exit(self, msg: str, code: int = 1) -> Never:
         r"""Print error message to stderr and terminate process.
 
         Args:
@@ -301,10 +300,6 @@ class Cli:
         print(f"❌ {msg}", file=sys.stderr)
         sys.exit(code)
 
-    def __del__(self) -> None:
-        r"""Clean up resource handles upon garbage collection."""
-        self.cleanup()
-
     def cleanup(self) -> None:
         r"""Close any open file handles tracked by this CLI instance."""
         for handle in self._open_handles:
@@ -312,17 +307,26 @@ class Cli:
                 handle.close()
         self._open_handles.clear()
 
-    def msg(self, msg: str | None, **kwargs: Any) -> None:
+    def msg(
+        self,
+        msg: str | None,
+        *,
+        sep: str | None = " ",
+        end: str | None = "\n",
+        flush: bool = False,
+    ) -> None:
         r"""Print informational message to stderr if verbose mode is enabled.
 
         Args:
             msg (str | None): Message string to print.
-            **kwargs (Any): Additional keyword arguments passed to `print`.
+            sep (str | None): String inserted between values. Defaults to `" "`.
+            end (str | None): String appended after the message. Defaults to `"\n"`.
+            flush (bool): Whether to forcibly flush the stream. Defaults to `False`.
         """
         if self.verbose:
-            print(msg, file=sys.stderr, **kwargs)
+            print(msg, sep=sep, end=end, file=sys.stderr, flush=flush)
 
-    def progress(self, iterable: Iterable, msg: str) -> Iterable:  # type: ignore
+    def progress(self, iterable: Iterable[_T], msg: str) -> Iterator[_T]:
         r"""Wrap iterable to display live progress counter on stderr when verbose mode is active.
 
         Args:
@@ -332,10 +336,7 @@ class Cli:
         Returns:
             Iterable: Generator yielding items from original iterable while rendering progress.
         """
-        try:
-            total = len(iterable)  # type: ignore
-        except TypeError:
-            total = "?"
+        total: int | str = len(iterable) if isinstance(iterable, Sized) else "?"
 
         for i, item in enumerate(iterable, start=1):
             if self.verbose:
@@ -345,17 +346,25 @@ class Cli:
         if self.verbose:
             print(file=sys.stderr)
 
-    def open_file(self, file: str, mode: str = "rb") -> IO:  # type: ignore
-        r"""Open file path or return standard stdout stream handle with tracking.
+    @overload
+    def open_file(self, file: str, mode: Literal["rb", "wb", "ab", "r+b", "w+b"] = "rb") -> IO[bytes]: ...
+
+    @overload
+    def open_file(self, file: str, mode: Literal["r", "w", "a", "rt", "wt", "at", "r+", "w+"]) -> IO[str]: ...
+
+    def open_file(self, file: str, mode: str = "rb") -> IO[Any]:
+        r"""Open file path or return standard stdin/stdout stream handle with tracking.
 
         Args:
-            file (str): File path string or `"-"` / `"stdout"` for standard output stream.
+            file (str): File path string or `"-"` / `"stdin"` / `"stdout"` for standard streams.
             mode (str): File open mode flag. Defaults to `"rb"`.
 
         Returns:
             IO: Open file handle or system stream object.
         """
-        if file == "-" or file == "stdout":  # If the path is '-', return stdout
+        if "r" in mode and file in ("-", "stdin"):
+            return sys.stdin.buffer if "b" in mode else sys.stdin
+        if ("w" in mode or "a" in mode) and file in ("-", "stdout"):
             return sys.stdout.buffer if "b" in mode else sys.stdout
 
         handle = open(file, mode)
@@ -374,9 +383,9 @@ class Command(ABC):
         aliases (list[str]): Alternative trigger names or abbreviations for command.
         description (str): Detailed text explanation shown in command help.
         help_text (str): Brief single-line summary shown in parent subparser tables.
-        parser (argparse.ArgumentParser | None): Bound argument parser instance.
+        parser (argparse.ArgumentParser): Bound argument parser instance.
         subcommands (list[Command]): Child subcommand instances.
-        cli (Cli | None): Parent root CLI host application reference.
+        cli (Cli): Parent root CLI host application reference.
     """
 
     name: str = ""
@@ -386,9 +395,9 @@ class Command(ABC):
 
     def __init__(self) -> None:
         r"""Initialize command instance and populate metadata attributes."""
-        self.parser: argparse.ArgumentParser | None = None
+        self._parser: argparse.ArgumentParser | None = None
         self.subcommands: list[Command] = []
-        self.cli: Cli | None = None
+        self._cli: Cli | None = None
 
         # Auto-populate name from the class name
         if not self.name:
@@ -396,14 +405,50 @@ class Command(ABC):
 
         # Auto-populate description from class docstring
         if not self.description:
-            if type(self).__doc__ and type(self).__doc__ != Command.__doc__:
-                self.description = type(self).__doc__  # type: ignore
+            if (doc := type(self).__doc__) and doc != Command.__doc__:
+                self.description = doc
 
         # Auto-populate short help text from the first line of the description
         if not self.help_text and self.description:
             self.help_text = self.description.strip().split("\n")[0]
 
         self.register_subcommands()
+
+    @property
+    def parser(self) -> argparse.ArgumentParser:
+        r"""Bound argument parser for this command.
+
+        Returns:
+            argparse.ArgumentParser: Bound parser created during `build()`.
+
+        Raises:
+            RuntimeError: If accessed before `build()` has wired the parser.
+        """
+        if self._parser is None:
+            raise RuntimeError(f"Command '{self.name}' has no parser yet; call build() first.")
+        return self._parser
+
+    @parser.setter
+    def parser(self, value: argparse.ArgumentParser) -> None:
+        self._parser = value
+
+    @property
+    def cli(self) -> Cli:
+        r"""Root CLI application bound to this command.
+
+        Returns:
+            Cli: Parent root CLI host application.
+
+        Raises:
+            RuntimeError: If accessed before `Cli.add_command()` has bound this command.
+        """
+        if self._cli is None:
+            raise RuntimeError(f"Command '{self.name}' is not bound to a Cli instance.")
+        return self._cli
+
+    @cli.setter
+    def cli(self, value: Cli) -> None:
+        self._cli = value
 
     def register_subcommands(self) -> None:
         r"""Register child subcommand instances into `subcommands` list."""
@@ -421,88 +466,6 @@ class Command(ABC):
         """
         return None
 
-    def add_output_arguments(
-        self,
-        opts: argparse._ArgumentGroup,
-        tsv_flags: tuple[str, str] = ("-o", "--out"),
-        include_json: bool = True,
-    ) -> None:
-        r"""Add standard report and FASTA file output options to argument group.
-
-        Args:
-            opts (argparse._ArgumentGroup): Target argument group to populate.
-            tsv_flags (tuple[str, str]): Short and long flag options for TSV report output.
-                Defaults to `("-o", "--out")`.
-            include_json (bool): Flag indicating whether to include `--json` argument option.
-                Defaults to `True`.
-        """
-        help_msg = (
-            "Write serotyping results as a TSV report to a file (default: %(default)s)"
-            if tsv_flags[0] == "-o"
-            else "Write serotyping results as a TSV report to a file (default: %(const)s)"
-        )
-        opts.add_argument(
-            tsv_flags[0],
-            tsv_flags[1],
-            metavar="FILE",
-            nargs="?" if tsv_flags[0] == "-t" else None,
-            default="stdout" if tsv_flags[0] == "-o" else None,
-            const="stdout" if tsv_flags[0] == "-t" else None,
-            help=help_msg,
-        )
-        opts.add_argument(
-            "-l",
-            "--loci",
-            metavar="DIR",
-            nargs="?",
-            const="./",
-            type=Path,
-            help="Write locus nucleotide fasta files to a directory (default: %(const)s)",
-        )
-        opts.add_argument(
-            "-g",
-            "--genes",
-            metavar="DIR",
-            nargs="?",
-            const="./",
-            type=Path,
-            help="Write gene nucleotide fasta files to a directory (default: %(const)s)",
-        )
-        opts.add_argument(
-            "-p",
-            "--proteins",
-            metavar="DIR",
-            nargs="?",
-            const="./",
-            type=Path,
-            help="Write translation amino-acid fasta files to a directory (default: %(const)s)",
-        )
-        if include_json:
-            opts.add_argument(
-                "-j",
-                "--json",
-                metavar="FILE",
-                nargs="?",
-                const="kaptive_results.jsonl",
-                help="Write serialised results to a newline-delimited JSON (default: %(const)s)",
-            )
-        opts.add_argument(
-            "--pha4ge",
-            metavar="FILE",
-            nargs="?",
-            const="kaptive_results.pha4ge",
-            type=Path,
-            help="Write PHA4GE-compliant serotyping report to a TSV file (default: %(const)s)",
-        )
-        opts.add_argument(
-            "--plots",
-            metavar="DIR",
-            nargs="?",
-            const="./",
-            type=Path,
-            help="Generate interactive locus plots to a directory (default: %(const)s)",
-        )
-
     def __call__(self, args: argparse.Namespace) -> None:
         r"""Execute command business logic for parsed arguments.
 
@@ -513,7 +476,7 @@ class Command(ABC):
 
     def build(
         self,
-        subparsers: argparse._SubParsersAction,  # type: ignore
+        subparsers: argparse._SubParsersAction[Any],
         parent_parsers: list[argparse.ArgumentParser] | None = None,
     ) -> None:
         r"""Wire command parser and subcommands into parent argparse hierarchy.
@@ -538,7 +501,7 @@ class Command(ABC):
 
         # Rename the default options group and move it to the bottom of the help menu
         if hasattr(self.parser, "_optionals"):
-            self.parser._optionals.title = Colors.wrap("🌎 Global options", Colors.BOLD)
+            self.parser._optionals.title = "🌎 Global options"
             # Pop the group out of the internal list and append it to the end
             groups = self.parser._action_groups
             if self.parser._optionals in groups:
@@ -553,7 +516,7 @@ class Command(ABC):
             # If this command doesn't do anything itself, it MUST require a subcommand
             is_required = type(self).__call__ == Command.__call__
             sub_action = self.parser.add_subparsers(
-                title=Colors.wrap(f"'{self.name}' subcommands", Colors.BOLD),
+                title=f"'{self.name}' subcommands",
                 dest=f"{self.name}_subcommand",
                 required=is_required,
             )
@@ -564,7 +527,8 @@ class Command(ABC):
                 child_parents.append(shared)
 
             for cmd in self.subcommands:
-                cmd.cli = self.cli
+                if self._cli is not None:
+                    cmd.cli = self._cli
                 cmd.build(sub_action, parent_parsers=child_parents)
 
 

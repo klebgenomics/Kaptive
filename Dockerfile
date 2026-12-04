@@ -14,18 +14,16 @@ COPY pyproject.toml uv.lock ./
 
 # Install dependencies (without the project itself) to cache the layer
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --extra plot --extra json --no-install-project
+    uv sync --frozen --no-dev --extra all --no-install-project
 
 # Copy the rest of the project source
 COPY src ./src
 COPY README.md LICENSE ./
-# Accept the version explicitly to avoid needing git installed in the slim container
-ARG SETUPTOOLS_SCM_PRETEND_VERSION
-ENV SETUPTOOLS_SCM_PRETEND_VERSION=${SETUPTOOLS_SCM_PRETEND_VERSION}
 
-# Install the project
+# Accept the version explicitly (with a valid PEP 440 fallback) to avoid needing git in the slim container
+ARG VERSION=0.0.0+docker
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --frozen --no-dev --extra plot --extra json
+    SETUPTOOLS_SCM_PRETEND_VERSION=${VERSION#v} uv sync --frozen --no-dev --extra all
 
 # Add the virtual environment to the PATH so the 'kaptive' command is available globally
 ENV PATH="/app/.venv/bin:$PATH"

@@ -18,22 +18,22 @@ Aliases:
 
 
 ```text
-[1;36musage: [0m[1;36m[0mkaptive database [1;36m[options][0m [1;36m[subcommand][0m ...
+usage: kaptive database [options]
+                        [subcommand] ...
 
-[1m📦 Manage local and remote Kaptive databases.
+📦 Manage local and remote Kaptive databases.
 
 Aggregates subcommands for listing, installing, updating, resetting, adding,
 extracting, and displaying metadata for Kaptive databases.
 
 Aliases:
     db
-[0m
 
-[1;36m[1m🌎 Global options[0m[0m:
+🌎 Global options:
   -h, --help            show this help message and exit
   -V, --verbose         Enable verbose output/progress
 
-[1;36m[1m'database' subcommands[0m[0m:
+'database' subcommands:
     list (ls)           📋 List all currently installed local databases.
     available (avail)   🌐 List all available official databases for installation.
     add                 🔗 Add a custom reference database from a GitHub repository.
@@ -56,20 +56,18 @@ local Kaptive directory (`~/.kaptive`).
 Aliases:
     ls
 
-
 ```text
-[1;36musage: [0m[1;36m[0m[1;36m[0mkaptive database list [1;36m[options][0m
+usage: kaptive database list [options]
 
-[1m📋 List all currently installed local databases.
+📋 List all currently installed local databases.
 
 Displays the keywords of all compiled `.pkl` databases found in the user's
 local Kaptive directory (`~/.kaptive`).
 
 Aliases:
     ls
-[0m
 
-[1;36m[1m🌎 Global options[0m[0m:
+🌎 Global options:
   -h, --help     show this help message and exit
   -V, --verbose  Enable verbose output/progress
 ```
@@ -84,20 +82,18 @@ that can be installed via `kaptive db install <keyword>`.
 Aliases:
     avail
 
-
 ```text
-[1;36musage: [0m[1;36m[0m[1;36m[0mkaptive database available [1;36m[options][0m
+usage: kaptive database available [options]
 
-[1m🌐 List all available official databases for installation.
+🌐 List all available official databases for installation.
 
 Displays the keywords of all officially supported databases curated in GitHub repositories
 that can be installed via `kaptive db install <keyword>`.
 
 Aliases:
     avail
-[0m
 
-[1;36m[1m🌎 Global options[0m[0m:
+🌎 Global options:
   -h, --help     show this help message and exit
   -V, --verbose  Enable verbose output/progress
 ```
@@ -109,26 +105,24 @@ Aliases:
 Fetches GenBank and TOML metadata files from any specified GitHub owner/repo/branch,
 compiles the database, and registers it in the local cache.
 
-
 ```text
-[1;36musage: [0m[1;36m[0m[1;36m[0mkaptive database add [1;36m[options][0m database owner repo_name
+usage: kaptive database add [options] database owner repo_name
 
-[1m🔗 Add a custom reference database from a GitHub repository.
+🔗 Add a custom reference database from a GitHub repository.
 
 Fetches GenBank and TOML metadata files from any specified GitHub owner/repo/branch,
 compiles the database, and registers it in the local cache.
-[0m
 
-[1;36m📥 Inputs[0m:
+📥 Inputs:
   database              Name for the new database
 
-[1;36m[1m🌐 GitHub Details[0m[0m:
+🌐 GitHub Details:
   owner                 GitHub repository owner
   repo_name             GitHub repository name
   -b, --branch [BRANCH]
                         GitHub repository branch (default: main)
 
-[1;36m[1m🌎 Global options[0m[0m:
+🌎 Global options:
   -h, --help            show this help message and exit
   -V, --verbose         Enable verbose output/progress
 ```
@@ -141,21 +135,19 @@ Downloads GenBank and TOML definition files from official repositories, compiles
 them into vectorized [`Database`][kaptive.db.core.Database] objects, and caches
 them locally.
 
-
 ```text
-[1;36musage: [0m[1;36m[0m[1;36m[0mkaptive database install [1;36m[options][0m database
+usage: kaptive database install [options] database
 
-[1m📦 Install known reference databases via keyword.
+📦 Install known reference databases via keyword.
 
 Downloads GenBank and TOML definition files from official repositories, compiles
 them into vectorized [`Database`][kaptive.db.core.Database] objects, and caches
 them locally.
-[0m
 
-[1;36m📥 Inputs[0m:
+📥 Inputs:
   database       Database keyword (see: `kaptive db avail`) or 'all'
 
-[1;36m[1m🌎 Global options[0m[0m:
+🌎 Global options:
   -h, --help     show this help message and exit
   -V, --verbose  Enable verbose output/progress
 ```
@@ -167,20 +159,18 @@ them locally.
 Checks installed databases against their source GitHub repositories for newer
 versions defined in TOML metadata and re-compiles modified databases.
 
-
 ```text
-[1;36musage: [0m[1;36m[0m[1;36m[0mkaptive database update [1;36m[options][0m [database]
+usage: kaptive database update [options] [database]
 
-[1m🔄 Update installed local databases from remote repositories.
+🔄 Update installed local databases from remote repositories.
 
 Checks installed databases against their source GitHub repositories for newer
 versions defined in TOML metadata and re-compiles modified databases.
-[0m
 
-[1;36m📥 Inputs[0m:
+📥 Inputs:
   database       Database keyword (see: `kaptive db list`) or 'all' (default: all)
 
-[1;36m[1m🌎 Global options[0m[0m:
+🌎 Global options:
   -h, --help     show this help message and exit
   -V, --verbose  Enable verbose output/progress
 ```
@@ -191,16 +181,14 @@ versions defined in TOML metadata and re-compiles modified databases.
 
 Deletes all compiled `.pkl` and metadata `.json` files from the local Kaptive cache directory.
 
-
 ```text
-[1;36musage: [0m[1;36m[0m[1;36m[0mkaptive database reset [1;36m[options][0m
+usage: kaptive database reset [options]
 
-[1m🧹 Uninstall all local databases and reset local cache.
+🧹 Uninstall all local databases and reset local cache.
 
 Deletes all compiled `.pkl` and metadata `.json` files from the local Kaptive cache directory.
-[0m
 
-[1;36m[1m🌎 Global options[0m[0m:
+🌎 Global options:
   -h, --help     show this help message and exit
   -V, --verbose  Enable verbose output/progress
 ```
@@ -212,24 +200,85 @@ Deletes all compiled `.pkl` and metadata `.json` files from the local Kaptive ca
 Aggregates subcommands for extracting locus nucleotide sequences (`loci`), gene
 coding sequences (`genes`), and translated amino acid sequences (`proteins`).
 
-
 ```text
-[1;36musage: [0m[1;36m[0m[1;36m[0mkaptive database extract [1;36m[options][0m [1;36m[subcommand][0m ...
+usage: kaptive database extract [options] [subcommand] ...
 
-[1m📤 Extract database records in FASTA format.
+📤 Extract database records in FASTA format.
 
 Aggregates subcommands for extracting locus nucleotide sequences (`loci`), gene
 coding sequences (`genes`), and translated amino acid sequences (`proteins`).
-[0m
 
-[1;36m[1m🌎 Global options[0m[0m:
+🌎 Global options:
   -h, --help            show this help message and exit
   -V, --verbose         Enable verbose output/progress
 
-[1;36m[1m'extract' subcommands[0m[0m:
+'extract' subcommands:
     loci                🧬 Extract locus nucleotide sequences in FASTA format.
     genes               🧩 Extract gene coding sequences in FASTA format.
     proteins            🧶 Extract translated protein sequences in FASTA format.
+```
+
+#### loci
+
+🧬 Extract locus nucleotide sequences in FASTA format.
+
+```text
+usage: kaptive database extract loci [options] database
+
+🧬 Extract locus nucleotide sequences in FASTA format.
+
+📥 Inputs:
+  database        Database path or keyword (see: `kaptive db list`)
+
+📤 Outputs:
+  -o, --out FILE  Output file to write fasta to (default: stdout)
+  --use-indices   Use numeric indices instead of string IDs for fasta headers
+
+🌎 Global options:
+  -h, --help      show this help message and exit
+  -V, --verbose   Enable verbose output/progress
+```
+
+#### genes
+
+🧩 Extract gene coding sequences in FASTA format.
+
+```text
+usage: kaptive database extract genes [options] database
+
+🧩 Extract gene coding sequences in FASTA format.
+
+📥 Inputs:
+  database        Database path or keyword (see: `kaptive db list`)
+
+📤 Outputs:
+  -o, --out FILE  Output file to write fasta to (default: stdout)
+  --use-indices   Use numeric indices instead of string IDs for fasta headers
+
+🌎 Global options:
+  -h, --help      show this help message and exit
+  -V, --verbose   Enable verbose output/progress
+```
+
+#### proteins
+
+🧶 Extract translated protein sequences in FASTA format.
+
+```text
+usage: kaptive database extract proteins [options] database
+
+🧶 Extract translated protein sequences in FASTA format.
+
+📥 Inputs:
+  database        Database path or keyword (see: `kaptive db list`)
+
+📤 Outputs:
+  -o, --out FILE  Output file to write fasta to (default: stdout)
+  --use-indices   Use numeric indices instead of string IDs for fasta headers
+
+🌎 Global options:
+  -h, --help      show this help message and exit
+  -V, --verbose   Enable verbose output/progress
 ```
 
 ### metadata (info)
@@ -242,23 +291,21 @@ version, identity threshold, GenBank filename, DOIs, repository URL, and curator
 Aliases:
     info
 
-
 ```text
-[1;36musage: [0m[1;36m[0m[1;36m[0mkaptive database metadata [1;36m[options][0m database
+usage: kaptive database metadata [options] database
 
-[1m📊 Print detailed metadata of a Kaptive database.
+📊 Print detailed metadata of a Kaptive database.
 
 Displays summary information including organism, taxon ID, antigen type, synthesis pathway,
 version, identity threshold, GenBank filename, DOIs, repository URL, and curator contacts.
 
 Aliases:
     info
-[0m
 
-[1;36m📥 Inputs[0m:
+📥 Inputs:
   database       Database path or keyword (see: `kaptive db list`)
 
-[1;36m[1m🌎 Global options[0m[0m:
+🌎 Global options:
   -h, --help     show this help message and exit
   -V, --verbose  Enable verbose output/progress
 ```

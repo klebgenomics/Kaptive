@@ -7,13 +7,16 @@ report files adhering to original Kaptive or standard PHA4GE reporting formats.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Self
 
 import numpy as np
 
 from kaptive.serotyping.models import GeneState, SerotypingProblem, SerotypingResult
+
+_STATE_SUFFIXES = np.array([b"", b",partial", b",truncated", b",below_id_threshold"], dtype=np.bytes_)
+_STATE_SUFFIXES.flags.writeable = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -56,45 +59,6 @@ class ReportRow(ABC):
                 populated with result fields.
         """
         ...
-
-    @classmethod
-    def _parse_header_line(cls, header_line: bytes) -> list[str]:
-        r"""Parse a raw TSV header line into dataclass field names.
-
-        Args:
-            header_line (bytes): The raw UTF-8 encoded header bytes.
-
-        Returns:
-            list[str]: Ordered list of field names.
-        """
-        return header_line.rstrip(b"\r\n").decode("utf-8").split("\t")
-
-    @classmethod
-    def read_tsv(cls, lines: Iterable[bytes]) -> Iterator[Self]:
-        r"""Parse an iterable of TSV byte lines into report row instances.
-
-        Args:
-            lines (Iterable[bytes]): An iterable of byte strings (e.g. an open binary file).
-
-        Yields:
-            Self: Parsed instances of the concrete [`ReportRow`][kaptive.serotyping.io.ReportRow] subclass.
-        """
-        line_iter = iter(lines)
-        try:
-            header_line = next(line_iter)
-        except StopIteration:
-            return
-
-        field_names = cls._parse_header_line(header_line)
-        expected_fields = {f.name for f in fields(cls)}
-
-        for line in line_iter:
-            line = line.rstrip(b"\r\n")
-            if not line:
-                continue
-            values = line.split(b"\t")
-            kwargs = {name: val for name, val in zip(field_names, values) if name in expected_fields}
-            yield cls(**kwargs)
 
 
 @dataclass(slots=True, frozen=True)
@@ -176,17 +140,33 @@ class KaptiveRow(ReportRow):
         return b"\t".join(headers) + b"\n"
 
     @classmethod
-    def _parse_header_line(cls, header_line: bytes) -> list[str]:
-        r"""Parse a legacy Kaptive TSV header line back into dataclass field names.
+    def from_dict(cls, row: Mapping[str, str | bytes | None]) -> Self:
+        r"""Construct a [`KaptiveRow`][kaptive.serotyping.io.KaptiveRow] from a parsed TSV row mapping.
+
+        Accepts either human-readable TSV column headers emitted by [`header`][kaptive.serotyping.io.KaptiveRow.header]
+        (e.g. `'Expected genes in locus, details'`) or attribute names (e.g. `'Expected_genes_in_locus_details'`).
 
         Args:
-            header_line (bytes): The raw UTF-8 encoded header bytes.
+            row (Mapping[str, str | bytes | None]): Mapping from column header or field name to cell value.
 
         Returns:
-            list[str]: Ordered list of dataclass field names.
+            Self: Populated [`KaptiveRow`][kaptive.serotyping.io.KaptiveRow] instance.
+
+        Raises:
+            KeyError: If any required `KaptiveRow` column is absent from `row`.
         """
-        headers = header_line.rstrip(b"\r\n").split(b"\t")
-        return [h.replace(b", details", b"_details").replace(b" ", b"_").decode("utf-8") for h in headers]
+        kwargs: dict[str, bytes] = {}
+        for f in fields(cls):
+            header_key = f.name.replace("_details", ", details").replace("_", " ")
+            if header_key in row and row[header_key] is not None:
+                raw = row[header_key]
+            elif f.name in row and row[f.name] is not None:
+                raw = row[f.name]
+            else:
+                raise KeyError(f"Missing required KaptiveRow column {header_key!r}")
+            assert raw is not None
+            kwargs[f.name] = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        return cls(**kwargs)
 
     @classmethod
     def from_result(cls, result: SerotypingResult) -> "KaptiveRow":
@@ -213,7 +193,7 @@ class KaptiveRow(ReportRow):
         unexp = ~exp & ~extra
 
         def _format_genes(mask: np.ndarray) -> bytes:
-            r"""Helper to rapidly construct the details string for a specific masked subset of genes.
+            r"""Construct semicolon-separated gene details in vectorized byte space.
 
             Args:
                 mask (np.ndarray): Boolean mask selecting the subset of gene hits to format.
@@ -221,28 +201,21 @@ class KaptiveRow(ReportRow):
             Returns:
                 bytes: Semicolon-separated details string for the selected genes.
             """
-            indices = np.where(mask)[0]
+            indices = np.flatnonzero(mask)
             if indices.size == 0:
                 return b""
 
-            details = []
-            for i in indices:
-                gene_name = result.gene_seqs.ids[i].encode("utf-8")
-                parts = [
-                    gene_name,
-                    b"%.2f%%" % result.protein_identities[i],
-                    b"%.2f%%" % result.gene_hits.coverages[i],
-                ]
-
-                if states[i] == GeneState.PARTIAL.value:
-                    parts.append(b"partial")
-                elif states[i] == GeneState.TRUNCATED.value:
-                    parts.append(b"truncated")
-                elif states[i] == GeneState.NOVEL.value:
-                    parts.append(b"below_id_threshold")
-
-                details.append(b",".join(parts))
-            return b";".join(details)
+            entries = np.strings.add(
+                np.strings.add(
+                    np.strings.add(
+                        result.gene_seqs.ids[indices],
+                        np.strings.mod(b",%.2f%%", result.protein_identities[indices]),
+                    ),
+                    np.strings.mod(b",%.2f%%", result.gene_hits.coverages[indices]),
+                ),
+                _STATE_SUFFIXES[states[indices]],
+            )
+            return b";".join(entries.tolist())
 
         # Expected Inside
         mask_exp_in = in_loc & exp
@@ -252,7 +225,7 @@ class KaptiveRow(ReportRow):
         mask_exp_out = out_loc & exp
         n_exp_out = len(np.unique(result.gene_hits.gene_indices[mask_exp_out]))
 
-        expected_total = n_exp_in + n_exp_out + len(result.missing_expected_genes)
+        expected_total = result.expected_gene_count
 
         in_comp = (n_exp_in / expected_total * 100.0) if expected_total > 0 else 0.0
         exp_in_str = b"%d / %d (%.2f%%)" % (n_exp_in, expected_total, in_comp) if expected_total else b"0 / 0 (0.00%)"
@@ -267,12 +240,12 @@ class KaptiveRow(ReportRow):
         n_unexp_out = len(np.unique(result.gene_hits.gene_indices[out_loc & unexp]))
 
         return cls(
-            Kaptive_version=result.kaptive_version.encode(),
-            Database_name=result.database_name.encode(),
-            Database_version=result.database_version.encode(),
-            Assembly=result.genome.encode(),
-            Best_match_locus=result.best_locus_name.encode(),
-            Best_match_type=result.phenotype.encode(),
+            Kaptive_version=result.kaptive_version,
+            Database_name=result.database_name,
+            Database_version=result.database_version,
+            Assembly=result.genome,
+            Best_match_locus=result.best_locus_name,
+            Best_match_type=result.phenotype,
             Match_confidence=b"Typeable" if result.typeable else b"Untypeable",
             Problems=result.problems.to_symbols(),
             Identity=b"%.2f%%" % result.percent_identity,
@@ -282,16 +255,16 @@ class KaptiveRow(ReportRow):
             else b"%d" % int(result.length_discrepancy),
             Expected_genes_in_locus=exp_in_str,
             Expected_genes_in_locus_details=_format_genes(mask_exp_in),
-            Missing_expected_genes=b";".join(g.encode("utf-8") for g in result.missing_expected_genes),
+            Missing_expected_genes=(
+                b";".join(result.missing_expected_genes.tolist()) if len(result.missing_expected_genes) > 0 else b""
+            ),
             Other_genes_in_locus=b"%d" % n_unexp_in,
             Other_genes_in_locus_details=_format_genes(in_loc & unexp),
             Expected_genes_outside_locus=exp_out_str,
             Expected_genes_outside_locus_details=_format_genes(mask_exp_out),
             Other_genes_outside_locus=b"%d" % n_unexp_out,
             Other_genes_outside_locus_details=_format_genes(out_loc & unexp),
-            Truncated_genes_details=_format_genes(
-                (states == GeneState.TRUNCATED.value) | (states == GeneState.PARTIAL.value)
-            ),
+            Truncated_genes_details=_format_genes((in_loc | exp | extra) & (states == GeneState.TRUNCATED.value)),
             Extra_genes_details=_format_genes(extra),
         )
 
@@ -363,20 +336,20 @@ class Pha4geRow(ReportRow):
             if SerotypingProblem.UNEXPECTED_GENES in result.problems:
                 detail_parts.append(b"unexpected gene/s in locus")
             details = b"Best locus match: %b. Problems: %b" % (
-                result.best_locus_name.encode(),
+                result.best_locus_name,
                 b", ".join(detail_parts),
             )
         else:
-            details = b"Best locus match: %b." % result.best_locus_name.encode()
+            details = b"Best locus match: %b." % result.best_locus_name
 
         return cls(
-            sample=result.genome.encode(),
-            genotyping_schema_taxon=b"%s [NCBITaxon:%d]" % (result.database_organism.encode(), result.database_taxon),
-            genotyping_database_name=result.database_name.encode(),
-            genotyping_database_version=result.database_version.encode(),
-            genotyping_software_version=result.kaptive_version.encode(),
-            genotype=result.best_locus_name.encode(),
+            sample=result.genome,
+            genotyping_schema_taxon=b"%b [NCBITaxon:%d]" % (result.database_organism, result.database_taxon),
+            genotyping_database_name=result.database_name,
+            genotyping_database_version=result.database_version,
+            genotyping_software_version=result.kaptive_version,
+            genotype=result.best_locus_name,
             genotype_confidence_value=b"Typeable" if result.typeable else b"Untypeable",
-            genotype_predicted_phenotype=result.phenotype.encode(),
+            genotype_predicted_phenotype=result.phenotype,
             genotyping_details=details,
         )
