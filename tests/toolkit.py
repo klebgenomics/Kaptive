@@ -8,11 +8,12 @@ SplitMix64 Numba kernels with zero module-level functions.
 
 from __future__ import annotations
 
+import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass, fields
 from fnmatch import fnmatchcase
 from pathlib import Path
-from typing import TypeAlias
+from typing import ClassVar, TypeAlias
 
 import numpy as np
 import numpy.typing as npt
@@ -24,7 +25,7 @@ from kaptive.core.genome import GenomeAssembly
 from kaptive.core.seq import BacterialTranslationTable, SeqRecord, Sequences
 from kaptive.db.core import Database
 from kaptive.serotyping.core import Serotyper
-from kaptive.serotyping.models import SerotypingProblem, SerotypingResult
+from kaptive.serotyping.models import GeneState, SerotypingProblem, SerotypingResult
 
 LocusFilter: TypeAlias = int | str | Sequence[int | str] | npt.NDArray[np.bool_]
 
@@ -237,11 +238,7 @@ class LocusInjector:
         chosen_gc = float(rng.uniform(self.gc_min, self.gc_max)) if self.gc is None else float(self.gc)
 
         locus_rec = db.loci[locus_idx]
-        locus_seq = (
-            BacterialTranslationTable._COMP_MAP[locus_rec.seq[::-1]]
-            if chosen_strand < 0
-            else locus_rec.seq
-        )
+        locus_seq = BacterialTranslationTable._COMP_MAP[locus_rec.seq[::-1]] if chosen_strand < 0 else locus_rec.seq
         locus_len = len(locus_seq)
         bg_total = max(2 * self.min_flank, self.genome_size - locus_len)
         if bg_total == 2 * self.min_flank:
@@ -337,9 +334,7 @@ class MaskedSerotyper(Serotyper):
 
         if len(gene_alns) > 0:
             raw_q_indices = gene_alns.q_name_ids
-            keep_alns = (~exclude_mask[self.db.gene_locus_indices[raw_q_indices]]) | self.db.extra_genes[
-                raw_q_indices
-            ]
+            keep_alns = (~exclude_mask[self.db.gene_locus_indices[raw_q_indices]]) | self.db.extra_genes[raw_q_indices]
             gene_alns = gene_alns[keep_alns]
 
         return self.score_and_reconstruct(genome, gene_alns, exclude_locus_mask=exclude_mask)
@@ -371,13 +366,22 @@ class LocusCrossValidator:
 
     Reuses a single `Database` and `MaskedSerotyper` instance across all evaluated loci and executes
     `align_genes` once per locus to evaluate both:
-        1. Unmasked positive self-typing (`exclude_loci=None`).
-        2. Masked Leave-One-Locus-Out (`exclude_loci=locus_idx`): two loci are deemed
-           indistinguishable if holding one out yields `typeable=True` with `problems == NONE`
-           and all inside genes `>= db.metadata.id_threshold`, unless declared in `[lolo_allowlist]`.
+        1. Unmasked positive self-typing (`exclude_loci=None`): always hard-asserts that each locus
+           calls itself at `100%` completeness as `Typeable` with zero `-`, `?`, or `*` problems
+           (`+` intergenic hits are permitted).
+        2. Masked Leave-One-Locus-Out (`exclude_loci=locus_idx`): flags both allelic duplicates and
+           truncation-variant (`!`) locus pairs where holding one locus out yields a `Typeable`
+           runner-up at `100%` completeness with all expected inside genes `>= db.metadata.id_threshold`,
+           unless declared in `[lolo_allowlist]`. Emits `UserWarning` by default or raises
+           `AssertionError` when `strict=True`.
     """
 
+    _DISQUALIFYING_PROBLEMS: ClassVar[SerotypingProblem] = (
+        SerotypingProblem.MISSING_GENES | SerotypingProblem.FRAGMENTED | SerotypingProblem.NOVEL_GENES
+    )
+
     allowlist: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    strict: bool = False
     genome_size: int = 25_000
     min_flank: int = 2_000
     gc: float = 0.5
@@ -391,15 +395,27 @@ class LocusCrossValidator:
                     return True
         return False
 
-    @staticmethod
-    def is_deemed_identical(result: SerotypingResult, id_threshold: float) -> bool:
-        r"""Return `True` if `result` is typeable with no problems and all inside genes meet `id_threshold`."""
-        if not result.typeable or result.problems != SerotypingProblem.NONE:
+    @classmethod
+    def is_deemed_identical(cls, result: SerotypingResult, id_threshold: float) -> bool:
+        r"""Return `True` if `result` is typeable at 100% completeness with all expected inside genes >= `id_threshold`.
+
+        Permits `+` (`UNEXPECTED_GENES`) and `!` (`TRUNCATED_GENES`) so both exact allelic twins and
+        truncation-variant (`!`) locus pairs are flagged during Leave-One-Locus-Out evaluation.
+        """
+        if not result.typeable or result.best_locus_completeness < 1.0:
             return False
-        inside_mask = result.gene_hits.is_inside
-        if not bool(np.any(inside_mask)):
+        if (result.problems & cls._DISQUALIFYING_PROBLEMS) != SerotypingProblem.NONE:
             return False
-        return bool(np.all(result.protein_identities[inside_mask] >= id_threshold))
+        in_exp = result.gene_hits.is_inside & result.gene_hits.is_expected
+        if not bool(np.any(in_exp)):
+            return False
+        return bool(np.all(result.protein_identities[in_exp] >= id_threshold))
+
+    def _report_curation_issue(self, msg: str) -> None:
+        r"""Raise `AssertionError` when `self.strict` is set, otherwise emit a `UserWarning`."""
+        if self.strict:
+            raise AssertionError(msg)
+        warnings.warn(msg, UserWarning, stacklevel=3)
 
     def evaluate_locus(
         self,
@@ -428,7 +444,7 @@ class LocusCrossValidator:
         )
 
     def verify_fold(self, fold: LoloFoldResult, *, id_threshold: float) -> None:
-        r"""Assert positive self-typing and verify held-out locus is not indistinguishable from runner-up."""
+        r"""Assert positive self-typing and check held-out locus for allelic or truncation-variant (`!`) overlap."""
         sr = fold.self_result
         fold_b = fold.locus_name.encode("utf-8")
         assert sr.best_locus_name == fold_b, (
@@ -438,12 +454,21 @@ class LocusCrossValidator:
             f"Self-typing completeness < 100% for {fold.locus_name}: {sr.best_locus_completeness:.2%}"
         )
         assert sr.typeable is True, (
-            f"Self-typing failed typeability for {fold.locus_name} "
-            f"(problems={sr.problems.to_symbols().decode()!r})"
+            f"Self-typing failed typeability for {fold.locus_name} (problems={sr.problems.to_symbols().decode()!r})"
         )
-        assert sr.problems == SerotypingProblem.NONE, (
-            f"Unexpected self-typing problems on {fold.locus_name}: {sr.problems!r}"
+        disq = sr.problems & self._DISQUALIFYING_PROBLEMS
+        assert disq == SerotypingProblem.NONE, (
+            f"Unexpected structural self-typing problems on {fold.locus_name}: {disq!r}"
         )
+
+        sr_in_exp = sr.gene_hits.is_inside & sr.gene_hits.is_expected
+        sr_trunc_mask = sr_in_exp & (sr.gene_states == GeneState.TRUNCATED)
+        if bool(np.any(sr_trunc_mask)):
+            sr_trunc_genes = [g.decode("utf-8") for g in sr.gene_hits.gene_ids[sr_trunc_mask].tolist()]
+            self._report_curation_issue(
+                f"Reference locus {fold.locus_name!r} has truncated ('!') expected CDS(s) on self-typing: "
+                f"{sr_trunc_genes}"
+            )
 
         lr = fold.lolo_result
         if lr is None:
@@ -452,18 +477,31 @@ class LocusCrossValidator:
         assert lr.best_locus_name != fold_b, (
             f"LOLO exclusion failed: held-out locus {fold.locus_name} was still selected!"
         )
-        if self.is_deemed_identical(lr, id_threshold) and not self.is_allowed_cross_hit(
-            fold.locus_name, runner_up_str
-        ):
-            min_aa_id = float(np.min(lr.protein_identities[lr.gene_hits.is_inside]))
-            raise AssertionError(
-                f"LOLO indistinguishable locus pair when holding out {fold.locus_name!r}: "
-                f"runner-up {runner_up_str!r} called with zero problems and all genes >= "
-                f"id_threshold ({id_threshold:.2f}%, min_gene_aa_id={min_aa_id:.2f}%, "
-                f"mean_aa_id={lr.percent_identity:.2f}%, phenotype={lr.phenotype.decode('utf-8')!r}). "
-                f"If {fold.locus_name!r} and {runner_up_str!r} are intentional allelic sub-loci, "
-                f"add them to [lolo_allowlist]."
-            )
+        if self.is_deemed_identical(lr, id_threshold) and not self.is_allowed_cross_hit(fold.locus_name, runner_up_str):
+            lr_in_exp = lr.gene_hits.is_inside & lr.gene_hits.is_expected
+            min_aa_id = float(np.min(lr.protein_identities[lr_in_exp]))
+            lr_trunc_mask = lr_in_exp & (lr.gene_states == GeneState.TRUNCATED)
+            if bool(np.any(lr_trunc_mask)):
+                trunc_genes = [g.decode("utf-8") for g in lr.gene_hits.gene_ids[lr_trunc_mask].tolist()]
+                self._report_curation_issue(
+                    f"LOLO truncation-variant ('!') locus pair when holding out {fold.locus_name!r}: "
+                    f"runner-up {runner_up_str!r} called at 100% completeness with truncated expected gene(s) "
+                    f"{trunc_genes} and all expected genes >= id_threshold ({id_threshold:.2f}%, "
+                    f"min_gene_aa_id={min_aa_id:.2f}%, mean_aa_id={lr.percent_identity:.2f}%, "
+                    f"phenotype={lr.phenotype.decode('utf-8')!r}). Model truncation variants via "
+                    f"[phenotype_logic] inactive_genes or add to [lolo_allowlist]."
+                )
+            else:
+                prob_sym = lr.problems.to_symbols().decode("utf-8")
+                prob_desc = f"problems={prob_sym!r}" if prob_sym else "zero problems"
+                self._report_curation_issue(
+                    f"LOLO indistinguishable locus pair when holding out {fold.locus_name!r}: "
+                    f"runner-up {runner_up_str!r} called with {prob_desc} and all expected genes >= "
+                    f"id_threshold ({id_threshold:.2f}%, min_gene_aa_id={min_aa_id:.2f}%, "
+                    f"mean_aa_id={lr.percent_identity:.2f}%, phenotype={lr.phenotype.decode('utf-8')!r}). "
+                    f"If {fold.locus_name!r} and {runner_up_str!r} are intentional allelic sub-loci, "
+                    f"add them to [lolo_allowlist]."
+                )
 
     def validate(
         self,

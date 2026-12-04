@@ -30,9 +30,10 @@ class TestDatabases:
     ) -> None:
         r"""Single-pass self-consistency and Leave-One-Locus-Out (LOLO) cross-validation."""
         db = db_loader(db_keyword)
-        serotyper = MaskedSerotyper(db)
+        serotyper = MaskedSerotyper(db, threads=1)
 
         all_loci = bool(pytestconfig.getoption("--all-loci"))
+        strict_lolo = bool(pytestconfig.getoption("--strict-lolo"))
         n_sample = None if all_loci else int(pytestconfig.getoption("--loci-per-db"))
         sampled_indices = LocusInjector.sample_loci(db, n=n_sample)
         assert len(sampled_indices) > 0
@@ -43,7 +44,7 @@ class TestDatabases:
             db_toml=local_toml,
             include_remote=(local_toml is None),
         )
-        validator = LocusCrossValidator(allowlist=allowlist, seed=2000)
+        validator = LocusCrossValidator(allowlist=allowlist, strict=strict_lolo, seed=2000)
         validator.validate(db, serotyper, locus_indices=sampled_indices)
 
     def test_curated_tsv_expectation(

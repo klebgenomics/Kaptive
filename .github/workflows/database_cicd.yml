@@ -31,7 +31,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.kaptive
-          key: kaptive-curator-cache-${{ github.repository }}-${{ runner.os }}-v1
+          key: kaptive-curator-cache-${{ github.repository }}-${{ runner.os }}-${{ hashFiles('kaptive/src/kaptive/db/core.py', 'kaptive/src/kaptive/db/models.py') }}
+          restore-keys: |
+            kaptive-curator-cache-${{ github.repository }}-${{ runner.os }}-
 
       - name: Sync Kaptive test dependencies
         working-directory: kaptive

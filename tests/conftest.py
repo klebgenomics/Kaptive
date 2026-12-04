@@ -30,9 +30,7 @@ settings.register_profile(
     deadline=None,
     suppress_health_check=[HealthCheck.too_slow],
 )
-settings.load_profile(
-    os.environ.get("HYPOTHESIS_PROFILE", "ci" if os.environ.get("CI") else "dev")
-)
+settings.load_profile(os.environ.get("HYPOTHESIS_PROFILE", "ci" if os.environ.get("CI") else "dev"))
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -69,6 +67,12 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=[],
         metavar="FILE",
         help="Explicit path to a curated test.tsv expectation table.",
+    )
+    group.addoption(
+        "--strict-lolo",
+        action="store_true",
+        default=False,
+        help="Fail LOLO validation on allelic/truncation-variant ('!') locus overlaps and truncated reference CDSs.",
     )
 
 
@@ -113,8 +117,7 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
             include_remote=(run_integration and not has_explicit_local),
         )
         case_params = [
-            pytest.param(case, id=case.test_id, marks=pytest.mark.xdist_group(case.database))
-            for case in cases
+            pytest.param(case, id=case.test_id, marks=pytest.mark.xdist_group(case.database)) for case in cases
         ]
         metafunc.parametrize("curated_case", case_params)
 

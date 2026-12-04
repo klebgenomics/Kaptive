@@ -27,7 +27,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.kaptive
-          key: kaptive-db-cache-${{ runner.os }}-v1
+          key: kaptive-db-cache-${{ runner.os }}-${{ hashFiles('src/kaptive/db/core.py', 'src/kaptive/db/models.py') }}
+          restore-keys: |
+            kaptive-db-cache-${{ runner.os }}-
 
       - name: Sync dependencies
         run: uv sync --locked --dev

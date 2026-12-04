@@ -292,7 +292,7 @@ kaptive type kpsc_o tests/genomes/*.fna.gz | tail -n +2 >> tests/test.tsv
 
 ### Leave-One-Locus-Out (LOLO) Sister Sub-Loci (`[lolo_allowlist]`)
 
-During automated validation, Kaptive runs single-pass **Leave-One-Locus-Out (LOLO)** cross-validation on each reference locus: first verifying that the unmasked database calls the locus at 100% completeness (`typeable = True`, `problems == NONE`), and then masking that locus out of the alignment table. Two loci are deemed indistinguishable if holding one out yields a `typeable = True` call on another locus with **zero problems** (`problems == NONE`) and **all locus genes at or above `id_threshold`**.
+During automated validation, Kaptive runs single-pass **Leave-One-Locus-Out (LOLO)** cross-validation on each reference locus: first verifying that the unmasked database calls the locus itself at `100%` completeness (`typeable = True`, with zero `-`, `?`, or `*` structural problems; `+` intergenic hits are permitted), and then masking that locus out of the alignment table. Two loci are flagged as overlapping (emitting a curation warning by default, or failing when `--strict-lolo` is passed) if holding one out yields a `typeable = True` call on another locus at `100%` completeness with **all expected inside genes at or above `id_threshold`**—catching both allelic duplicates and truncation-variant (`!`) locus pairs that should instead be modeled via `[phenotype_logic]` `inactive_genes`.
 
 If your database intentionally contains allelic sister sub-loci whose genes all exceed `id_threshold` with identical gene architecture (for example `OL2α.1` and `OL2α.2`), declare allowed cross-matches in your `<Database>.toml` using `fnmatch` wildcards:
 

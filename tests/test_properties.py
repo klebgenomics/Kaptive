@@ -675,9 +675,30 @@ class TestDatabaseCompilationAndSchemaProperties:
         r"""Generate a deterministic stop-free internal coding sequence with ATG...TAA."""
         rng = np.random.default_rng(seed)
         sense_codons = [
-            b"GCT", b"GCC", b"GCA", b"GCG", b"CGT", b"CGC", b"AAC", b"GAC",
-            b"TGC", b"CAG", b"GAA", b"GGT", b"CAC", b"ATC", b"CTG", b"AAA",
-            b"TTC", b"CCG", b"TCC", b"ACC", b"TGG", b"TAC", b"GTT", b"GTG",
+            b"GCT",
+            b"GCC",
+            b"GCA",
+            b"GCG",
+            b"CGT",
+            b"CGC",
+            b"AAC",
+            b"GAC",
+            b"TGC",
+            b"CAG",
+            b"GAA",
+            b"GGT",
+            b"CAC",
+            b"ATC",
+            b"CTG",
+            b"AAA",
+            b"TTC",
+            b"CCG",
+            b"TCC",
+            b"ACC",
+            b"TGG",
+            b"TAC",
+            b"GTT",
+            b"GTG",
         ]
         picks = rng.integers(0, len(sense_codons), size=max(1, n_codons - 2))
         return b"ATG" + b"".join(sense_codons[int(i)] for i in picks) + b"TAA"
@@ -1263,3 +1284,58 @@ class TestSerotypingReportingProperties:
             completeness=1.0,
         )
         assert SerotypingProblem.NOVEL_GENES in res_exp_novel.problems
+
+    def test_lolo_flags_truncation_variants_and_permits_plus_self_typing(self) -> None:
+        from tests.toolkit import LoloFoldResult
+
+        # Self-typing result for 'loc_trunc' with an unannotated '+' intergenic hit (permitted without warning)
+        self_res = dataclasses.replace(
+            self._make_synthetic_result(
+                gene_indices=np.array([0, 99], dtype=np.int32),
+                is_inside=np.array([True, True], dtype=bool),
+                is_expected=np.array([True, False], dtype=bool),
+                is_extra=np.array([False, False], dtype=bool),
+                states=np.array([GeneState.NORMAL.value, GeneState.TRUNCATED.value], dtype=np.int8),
+                coverages=np.array([100.0, 25.0], dtype=np.float32),
+                gene_ids=np.array([b"loc_trunc_01_gA", b"loc9_04_remnant"], dtype=np.bytes_),
+                expected_positions=np.array([1, 4], dtype=np.int32),
+                expected_total=1,
+                completeness=1.0,
+            ),
+            best_locus_name=b"loc_trunc",
+        )
+        # Runner-up 'loc_full' called at 100% completeness with expected gene truncated ('!')
+        lolo_trunc_res = dataclasses.replace(
+            self._make_synthetic_result(
+                gene_indices=np.array([10, 11], dtype=np.int32),
+                is_inside=np.array([True, True], dtype=bool),
+                is_expected=np.array([True, True], dtype=bool),
+                is_extra=np.array([False, False], dtype=bool),
+                states=np.array([GeneState.NORMAL.value, GeneState.TRUNCATED.value], dtype=np.int8),
+                coverages=np.array([100.0, 62.0], dtype=np.float32),
+                gene_ids=np.array([b"loc_full_01_gA", b"loc_full_02_atr12"], dtype=np.bytes_),
+                expected_positions=np.array([1, 2], dtype=np.int32),
+                expected_total=2,
+                completeness=1.0,
+            ),
+            best_locus_name=b"loc_full",
+        )
+        assert SerotypingProblem.TRUNCATED_GENES in lolo_trunc_res.problems
+        assert LocusCrossValidator.is_deemed_identical(lolo_trunc_res, 82.5) is True
+
+        fold = LoloFoldResult(
+            locus_idx=0,
+            locus_name="loc_trunc",
+            self_result=self_res,
+            lolo_result=lolo_trunc_res,
+        )
+
+        # Default (strict=False): '+' self-typing passes silently; truncation-variant LOLO emits UserWarning
+        with pytest.warns(UserWarning, match=r"LOLO truncation-variant \('!'\)"):
+            LocusCrossValidator(strict=False).verify_fold(fold, id_threshold=82.5)
+
+        # strict=True raises AssertionError unless covered by allowlist
+        with pytest.raises(AssertionError, match=r"LOLO truncation-variant \('!'\)"):
+            LocusCrossValidator(strict=True).verify_fold(fold, id_threshold=82.5)
+
+        LocusCrossValidator(allowlist=(("loc_*", ("loc_*",)),), strict=True).verify_fold(fold, id_threshold=82.5)
