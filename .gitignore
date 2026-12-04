@@ -218,3 +218,4 @@ docs/kaptive_web/
 scripts/train_ml_model.py
 .karva_cache/
 ab_k_check/
+kp_check/

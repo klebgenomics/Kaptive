@@ -12,16 +12,14 @@ Modules:
     collections: Protocol base classes for Structure-of-Arrays containers
         (e.g., [`BatchedContainer`][kaptive.core.collections.BatchedContainer],
         [`RaggedArrayContainer`][kaptive.core.collections.RaggedArrayContainer]).
-    genome: Genome assembly parsing and FASTA sequence iteration
-        (e.g., [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly],
-        [`FastaReader`][kaptive.core.genome.FastaReader]).
+    genome: Genome assembly parsing and FASTA sequence loading
+        (e.g., [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly]).
     interval: Genomic interval representations, clustering, and overlap resolution
         (e.g., [`Interval`][kaptive.core.interval.Interval],
         [`Intervals`][kaptive.core.interval.Intervals],
         [`Strand`][kaptive.core.interval.Strand]).
-    kmers: MinHash and Randstrobe k-mer indexing and matching engines
+    kmers: Randstrobe k-mer indexing and matching engines
         (e.g., [`RandstrobeIndex`][kaptive.core.kmers.RandstrobeIndex],
-        [`FracMinHashIndex`][kaptive.core.kmers.FracMinHashIndex],
         [`Seeds`][kaptive.core.kmers.Seeds]).
     pairwise: Batched dynamic programming pairwise alignment engines
         (e.g., [`PairwiseAligner`][kaptive.core.pairwise.PairwiseAligner],

@@ -43,11 +43,8 @@ Kaptive databases are curated in Genbank format consisting of **unique** loci
 each with a single record with the following requirements:
 
 - The `source` feature must contain a `note` qualifier which begins with
-  a label such as `K locus:`. Whatever follows is used as the locus name
-  reported in the Kaptive output. The label is automatically determined,
-  and any consistent label ending in a colon will work. However, the
-  user can specify exactly which label to use with `--locus_label`, if
-  desired.
+  a label such as `K locus:` or `locus:`. Whatever follows is used as the locus name
+  reported in the Kaptive output.
 - The `source` feature may optionally contain a `note` qualifier which
   begins with a label such as `K type:` that specifies the
   phenotype (e.g. serotype or defined polysaccharide structure name) associated with the locus (if known). In cases where only
@@ -90,7 +87,6 @@ with a `.toml` extension in place of the `.gbk` extension.
     taxon = 3390273
     antigen = "Capsular polysaccharide"
     pathway = "Wzx/Wzy-dependent"
-    prefix = "K"
     version = "3.2.1"
     id_threshold = 82.5
     doi = ["10.1099/mgen.0.000102", "10.1099/mgen.0.000800"]
@@ -158,6 +154,16 @@ For these reasons, it also made sense to define the phenotype logic here too!
     ```
 
     Here, the first line states that if *gmlA*, *gmlB* and *gmlC* are present in a genome carrying any of the OL2α.1, OL2α.2 or OL2α.3 loci, the phenotype will be predicted as 'O2β'. All genes must be present and detected without truncations in order for this phenotype to apply. If only a subset of genes are detected and/or if one or more of the genes includes a nonsense or frameshift mutation, the phenotype will be reported as the default type specified in the `O type:` label in the O locus `source` qualifier (in this case it would be O2α). 
+
+??? example "Example Phenotype Suffix Logic (`as_suffix`)"
+
+    ```toml
+    [phenotype_logic]
+    "_modA" = { loci = ["KL*"], extra_genes = ["modA"], priority = 60, as_suffix = true }
+    "_modB" = { loci = ["KL1"], extra_genes = ["modB"], priority = 40, as_suffix = true }
+    ```
+
+    Setting `as_suffix = true` appends the rule identifier to the base (or highest-priority replacement) phenotype instead of replacing it. When multiple suffix rules match simultaneously, they are concatenated in descending `priority` order (default `50`), e.g. `K1_modA_modB`.
 
 !!! tip
     We developed an [app](https://kaptive-database-validator.streamlit.app/) to help you validate your database GenBank file, generate the metadata TOML and create phenotype logic.
@@ -250,9 +256,9 @@ Setting up your database is easy, just:
     If you make a broad change that affects multiple databases (for example, fixing a shared logic rule across both Klebsiella_pneumoniae_K and Klebsiella_pneumoniae_O), simply commit them together:
 
     ```bash
-    git add *.logic
-    git commit -m "fix: standardize capsule null logic across all databases"
-    git push origin main**
+    git add *.toml
+    git commit -m "patch: standardize capsule null logic across all databases"
+    git push origin main
     ```
 
     The workflow will detect every database that was modified, bump their `.toml` versions independently, and generate a separate release tag for each one.
@@ -271,17 +277,18 @@ Kaptive automatically validates every supported database without requiring curat
 
 ### Curated Genome Regression Table (`tests/test.tsv`)
 
-Curators can supply a tab-separated `tests/test.tsv` (or root `test.tsv`) in their database repository to assert expected serotyping calls across reference or clinical assemblies. Genomes can be specified either as **versioned NCBI assembly accessions** (`GCF_...` / `GCA_...`, downloaded on demand via the NCBI Datasets v2 API and cached locally in `~/.kaptive/genomes/`) or as relative FASTA paths (`tests/<isolate>.fna.gz`):
+Curators can supply a tab-separated `tests/test.tsv` (or root `test.tsv`) in their database repository using the **exact 22-column TSV output emitted by `kaptive type`** ([`KaptiveRow`][kaptive.serotyping.io.KaptiveRow]), plus an optional trailing `Notes` column. Every biological and identifying column (`Database name`, `Assembly`, and all 18 serotyping call and gene-detail columns from `Best match locus` through `Extra genes, details`) is compared directly so any subtle change in locus calls, phenotype rules, truncations, coverages, or outside hits is immediately flagged:
 
-```tsv
-genome	database	locus	phenotype	typeable	problems	min_coverage	min_identity	notes
-GCF_000009885.1	kpsc_k	KL1	K1	true	none	95.0	95.0	NTUH-K2044 reference K1
-GCF_000240185.1	kpsc_k	KL103	unknown	true		90.0	90.0	HS11286 reference
-mutant_isolate.fna.gz	kpsc_k	KL2	Capsule null	true	!			Frameshifted isolate
+```bash
+kaptive type kpsc_k tests/genomes/*.fna.gz -o tests/test.tsv
+kaptive type kpsc_o tests/genomes/*.fna.gz | tail -n +2 >> tests/test.tsv
 ```
 
-- **Required columns:** `genome`, `database`, `locus`, `phenotype`, `typeable` (`true`/`false`).
-- **Optional columns** (only asserted when non-empty): `problems` (Kaptive symbols `?-*+!`, `none`, or `|`-delimited flag names), `missing_genes`, `min_coverage`, `min_identity`, `sha256`, and `notes`.
+- **Genome resolution (`Assembly` column):**
+  - **Versioned NCBI accessions** (`GCF_...` / `GCA_...`, e.g. `GCA_003130915.1`): downloaded on demand via the NCBI Datasets v2 API and cached locally in `~/.kaptive/genomes/{accession}.fna.gz`.
+  - **Repository FASTAs** (`tests/genomes/<Assembly>.fna.gz` or `tests/<Assembly>.fna.gz`): resolved automatically from the `Assembly` stem emitted by `kaptive type` — no manual path editing required.
+- **Version provenance:** `Kaptive version` and `Database version` remain in `tests/test.tsv` as baseline provenance but are ignored during test comparison so routine software or database SemVer bumps do not break tests.
+- **Local pre-push validation:** Curators can validate local `.gbk`/`.toml` edits and `tests/test.tsv` before pushing with `pytest tests --integration --all-loci --db-repo /path/to/db-repo` from a local Kaptive checkout.
 
 ### Leave-One-Locus-Out (LOLO) Sister Sub-Loci (`[lolo_allowlist]`)
 

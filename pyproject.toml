@@ -26,12 +26,9 @@ classifiers = [
 dependencies = [
     "numpy>=2.4",
     "numba>=0.62",
-    "rammappy>=0.2.0",
+    "rammappy>=0.3.0",
     "gb-io>=0.4",
 ]
-
-[tool.uv.sources]
-rammappy = { path = "../rammappy", editable = true }
 
 [project.optional-dependencies]
 plot = ["plotly"]
@@ -43,7 +40,6 @@ docs = [
     "kaptive[all]",
     "zensical",
     "mkdocstrings[python]",
-    "deepl>=1.20",
 ]
 test = [
     "kaptive[all]",
@@ -63,7 +59,6 @@ lint = [
     "prek",
 ]
 dev = [
-    "kaptive[all]",
     { include-group = "docs" },
     { include-group = "test" },
     { include-group = "typing" },
@@ -75,7 +70,7 @@ Homepage = "https://klebgenomics.github.io/Kaptive/"
 Repository = "https://github.com/klebgenomics/Kaptive"
 Documentation = "https://klebgenomics.github.io/Kaptive/"
 "Bug Tracker" = "https://github.com/klebgenomics/Kaptive/issues"
-Changelog = "https://github.com/klebgenomics/Kaptive/blob/master/CHANGELOG.md"
+Changelog = "https://github.com/klebgenomics/Kaptive/blob/HEAD/CHANGELOG.md"
 
 [project.scripts]
 kaptive = "kaptive.cli:main"
@@ -87,9 +82,6 @@ requires = ["hatchling", "hatch-vcs"]
 [tool.hatch.version]
 source = "vcs"
 
-[tool.hatch.build.hooks.vcs]
-version-file = "src/kaptive/_version.py"
-
 [tool.hatch.build.targets.wheel]
 packages = ["src/kaptive"]
 
@@ -97,7 +89,6 @@ packages = ["src/kaptive"]
 line-length = 120
 src = ["src"]
 include = ["src/**/*.py", "src/**/*.pyi"]
-exclude = ["src/kaptive/_version.py"]
 target-version = "py312"
 
 [tool.ruff.lint]
@@ -118,7 +109,6 @@ python-version = "3.12"
 
 [tool.ty.src]
 include = ["src"]
-exclude = ["src/kaptive/_version.py"]
 
 [tool.ty.rules]
 missing-type-argument = "error"

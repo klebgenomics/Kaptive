@@ -14,7 +14,6 @@ import re
 import sys
 from abc import ABC
 from collections.abc import Iterable, Iterator, Sized
-from pathlib import Path
 from types import TracebackType
 from typing import IO, Any, Literal, Never, Self, TypeVar, overload
 
@@ -113,7 +112,8 @@ class KaptiveHelpFormatter(argparse.RawTextHelpFormatter):
                 colored_options = Colors.wrap("[options]", Colors.BOLD_CYAN)
                 result = result.replace(target, f"{target} {colored_options}", 1)
             # Colorize prefix
-            result = result.replace(actual_prefix, Colors.wrap(actual_prefix, Colors.BOLD_CYAN), 1)
+            if actual_prefix:
+                result = result.replace(actual_prefix, Colors.wrap(actual_prefix, Colors.BOLD_CYAN), 1)
 
         return result
 
@@ -214,11 +214,9 @@ class Cli:
 
         # Rename the default options group for the root parser
         if hasattr(self.parser, "_optionals"):
-            self.parser._optionals.title = Colors.wrap("🌎 Global options", Colors.BOLD)
+            self.parser._optionals.title = "🌎 Global options"
 
-        self.subparsers = self.parser.add_subparsers(
-            title=Colors.wrap("💬 Commands", Colors.BOLD), dest="command", required=True
-        )
+        self.subparsers = self.parser.add_subparsers(title="💬 Commands", dest="command", required=True)
         self._open_handles: list[IO[Any]] = []
 
     def add_command(self, command: Command) -> None:
@@ -237,21 +235,18 @@ class Cli:
             args (list[str] | None): Command line arguments to parse. Defaults to `sys.argv[1:]`.
 
         Raises:
-            SystemExit: If database error or web client error occurs during command execution.
+            SystemExit: If database error occurs during command execution.
         """
         parsed_args = self.parser.parse_args(args)
         self.verbose = getattr(parsed_args, "verbose", False)
 
-        if hasattr(parsed_args, "func"):
-            from kaptive.db import DatabaseError
+        from kaptive.db import DatabaseError
 
-            try:
-                parsed_args.func(parsed_args)
-            except DatabaseError as e:
-                print(f"❌ {e}", file=sys.stderr)
-                sys.exit(1)
-        else:
-            self.parser.print_help()
+        try:
+            parsed_args.func(parsed_args)
+        except DatabaseError as e:
+            print(f"❌ {e}", file=sys.stderr)
+            sys.exit(1)
 
     def __enter__(self) -> Self:
         r"""Enter context manager scope returning CLI instance.
@@ -304,10 +299,6 @@ class Cli:
         """
         print(f"❌ {msg}", file=sys.stderr)
         sys.exit(code)
-
-    def __del__(self) -> None:
-        r"""Clean up resource handles upon garbage collection."""
-        self.cleanup()
 
     def cleanup(self) -> None:
         r"""Close any open file handles tracked by this CLI instance."""
@@ -362,16 +353,18 @@ class Cli:
     def open_file(self, file: str, mode: Literal["r", "w", "a", "rt", "wt", "at", "r+", "w+"]) -> IO[str]: ...
 
     def open_file(self, file: str, mode: str = "rb") -> IO[Any]:
-        r"""Open file path or return standard stdout stream handle with tracking.
+        r"""Open file path or return standard stdin/stdout stream handle with tracking.
 
         Args:
-            file (str): File path string or `"-"` / `"stdout"` for standard output stream.
+            file (str): File path string or `"-"` / `"stdin"` / `"stdout"` for standard streams.
             mode (str): File open mode flag. Defaults to `"rb"`.
 
         Returns:
             IO: Open file handle or system stream object.
         """
-        if file == "-" or file == "stdout":  # If the path is '-', return stdout
+        if "r" in mode and file in ("-", "stdin"):
+            return sys.stdin.buffer if "b" in mode else sys.stdin
+        if ("w" in mode or "a" in mode) and file in ("-", "stdout"):
             return sys.stdout.buffer if "b" in mode else sys.stdout
 
         handle = open(file, mode)
@@ -473,88 +466,6 @@ class Command(ABC):
         """
         return None
 
-    def add_output_arguments(
-        self,
-        opts: argparse._ArgumentGroup,
-        tsv_flags: tuple[str, str] = ("-o", "--out"),
-        include_json: bool = True,
-    ) -> None:
-        r"""Add standard report and FASTA file output options to argument group.
-
-        Args:
-            opts (argparse._ArgumentGroup): Target argument group to populate.
-            tsv_flags (tuple[str, str]): Short and long flag options for TSV report output.
-                Defaults to `("-o", "--out")`.
-            include_json (bool): Flag indicating whether to include `--json` argument option.
-                Defaults to `True`.
-        """
-        help_msg = (
-            "Write serotyping results as a TSV report to a file (default: %(default)s)"
-            if tsv_flags[0] == "-o"
-            else "Write serotyping results as a TSV report to a file (default: %(const)s)"
-        )
-        opts.add_argument(
-            tsv_flags[0],
-            tsv_flags[1],
-            metavar="FILE",
-            nargs="?" if tsv_flags[0] == "-t" else None,
-            default="stdout" if tsv_flags[0] == "-o" else None,
-            const="stdout" if tsv_flags[0] == "-t" else None,
-            help=help_msg,
-        )
-        opts.add_argument(
-            "-l",
-            "--loci",
-            metavar="DIR",
-            nargs="?",
-            const="./",
-            type=Path,
-            help="Write locus nucleotide fasta files to a directory (default: %(const)s)",
-        )
-        opts.add_argument(
-            "-g",
-            "--genes",
-            metavar="DIR",
-            nargs="?",
-            const="./",
-            type=Path,
-            help="Write gene nucleotide fasta files to a directory (default: %(const)s)",
-        )
-        opts.add_argument(
-            "-p",
-            "--proteins",
-            metavar="DIR",
-            nargs="?",
-            const="./",
-            type=Path,
-            help="Write translation amino-acid fasta files to a directory (default: %(const)s)",
-        )
-        if include_json:
-            opts.add_argument(
-                "-j",
-                "--json",
-                metavar="FILE",
-                nargs="?",
-                const="kaptive_results.jsonl",
-                help="Write serialised results to a newline-delimited JSON (default: %(const)s)",
-            )
-        opts.add_argument(
-            "--pha4ge",
-            metavar="FILE",
-            nargs="?",
-            const="kaptive_results.pha4ge",
-            type=Path,
-            help="Write PHA4GE-compliant serotyping report to a TSV file (default: %(const)s)",
-        )
-        opts.add_argument(
-            "--plots",
-            metavar="DIR",
-            nargs="?",
-            const="./",
-            type=Path,
-            help="Generate interactive locus plots to a directory (default: %(const)s)",
-        )
-
     def __call__(self, args: argparse.Namespace) -> None:
         r"""Execute command business logic for parsed arguments.
 
@@ -590,7 +501,7 @@ class Command(ABC):
 
         # Rename the default options group and move it to the bottom of the help menu
         if hasattr(self.parser, "_optionals"):
-            self.parser._optionals.title = Colors.wrap("🌎 Global options", Colors.BOLD)
+            self.parser._optionals.title = "🌎 Global options"
             # Pop the group out of the internal list and append it to the end
             groups = self.parser._action_groups
             if self.parser._optionals in groups:
@@ -605,7 +516,7 @@ class Command(ABC):
             # If this command doesn't do anything itself, it MUST require a subcommand
             is_required = type(self).__call__ == Command.__call__
             sub_action = self.parser.add_subparsers(
-                title=Colors.wrap(f"'{self.name}' subcommands", Colors.BOLD),
+                title=f"'{self.name}' subcommands",
                 dest=f"{self.name}_subcommand",
                 required=is_required,
             )

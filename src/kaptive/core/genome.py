@@ -1,6 +1,6 @@
 r"""Module for loading, parsing, and managing genomic sequence assemblies and FASTA I/O.
 
-This module provides high-performance FASTA file reading using `rammappy` Rust bindings
+This module provides high-performance FASTA loading using `rammappy` Rust bindings
 and encapsulates genome assemblies in the [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly]
 dataclass, supported by transparent decompression (`.gz`, `.bz2`, `.xz`).
 """
@@ -9,93 +9,22 @@ from __future__ import annotations
 
 import threading
 from bz2 import open as bzopen
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
-from gzip import open as gzopen
 from lzma import open as lzopen
 from pathlib import Path
 from re import compile as re_compile
-from types import TracebackType
 from typing import IO, Any, ClassVar, Self
 
 import numpy as np
 import numpy.typing as npt
-from rammappy import Index, parse_fasta_bytes
+from rammappy import FastxReader, Index, Record, parse_fasta_bytes
 
+from kaptive.core.collections import offsets_from_lengths
 from kaptive.core.seq import SeqRecord, Sequences
 
 
 # Classes --------------------------------------------------------------------------------------------------------------
-class FastaReader(Iterator[SeqRecord]):
-    r"""High-performance FASTA file iterator.
-
-    Parses raw binary FASTA streams into [`SeqRecord`][kaptive.core.seq.SeqRecord] instances
-    using optimized C/Rust bindings via `rammappy`. Assumes the input handle is opened in
-    binary mode (`'rb'`).
-
-    Args:
-        handle (IO[bytes]): An open binary stream containing FASTA sequence data.
-    """
-
-    def __init__(self, handle: IO[bytes]) -> None:
-        r"""Initialize the FASTA reader and parse the underlying stream.
-
-        Args:
-            handle (IO[bytes]): Open binary file-like object containing FASTA data.
-        """
-        self._handle = handle
-
-        # Read the entire stream and parse using rammappy's high-performance Rust parser
-        self._parsed = parse_fasta_bytes(self._handle.read())
-        self._generator = (SeqRecord.from_buffer(rec.name, rec.sequence_view) for rec in self._parsed)
-
-    def __enter__(self) -> Self:
-        r"""Enter the runtime context for the FASTA reader.
-
-        Returns:
-            FastaReader: The current reader context manager instance.
-        """
-        return self
-
-    def __exit__(
-        self,
-        exc_type: type[BaseException] | None,
-        exc_val: BaseException | None,
-        exc_tb: TracebackType | None,
-    ) -> None:
-        r"""Exit the runtime context and close the underlying binary stream.
-
-        Args:
-            exc_type (type[BaseException] | None): Exception type if an exception was raised inside context.
-            exc_val (BaseException | None): Exception instance if an exception was raised.
-            exc_tb (TracebackType | None): Traceback object if an exception was raised.
-        """
-        self._handle.close()
-
-    def __del__(self) -> None:
-        r"""Clean up resources by closing the underlying binary handle if still open."""
-        self._handle.close()
-
-    def __iter__(self) -> Self:
-        r"""Return the iterator object itself.
-
-        Returns:
-            Iterator[SeqRecord]: Iterator yielding parsed [`SeqRecord`][kaptive.core.seq.SeqRecord] objects.
-        """
-        return self
-
-    def __next__(self) -> SeqRecord:
-        r"""Fetch the next sequence record from the parsed FASTA stream.
-
-        Returns:
-            SeqRecord: The next FASTA record as a [`SeqRecord`][kaptive.core.seq.SeqRecord].
-
-        Raises:
-            StopIteration: When all FASTA records have been consumed.
-        """
-        return next(self._generator)
-
-
 @dataclass(slots=True, frozen=True)
 class GenomeAssembly:
     r"""Container for a genome assembly with support for transparent decompression.
@@ -110,7 +39,10 @@ class GenomeAssembly:
     """
 
     _SEQUENCE_FILE_REGEX = re_compile(r"\.(?P<ext>f(asta|a|na|fn|as))(\.(?P<compression>gz|bz2|xz))?$")
-    _OPENERS: ClassVar[dict[str, Callable[..., Any]]] = {"gz": gzopen, "bz2": bzopen, "xz": lzopen}
+    _OPENERS: ClassVar[dict[str, Callable[..., Any]]] = {
+        "bz2": bzopen,
+        "xz": lzopen,
+    }
     id: bytes
     contigs: Sequences
     _id_map: dict[bytes, int] | None = field(default=None, init=False, repr=False, hash=False, compare=False)
@@ -137,7 +69,7 @@ class GenomeAssembly:
         return mapping
 
     @classmethod
-    def ensure(cls, genome: GenomeAssembly | str | Path | IO[bytes]) -> Self:
+    def ensure(cls, genome: GenomeAssembly | str | Path | IO[bytes]) -> GenomeAssembly:
         r"""Ensure the input object is coerced into a [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly].
 
         Args:
@@ -147,10 +79,8 @@ class GenomeAssembly:
         Returns:
             GenomeAssembly: Validated or loaded [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly] instance.
         """
-        if isinstance(genome, cls):
-            return genome
         if isinstance(genome, GenomeAssembly):
-            return cls.from_records(genome.id, genome.contigs)
+            return genome
         if isinstance(genome, (str, Path)):
             return cls.from_file(genome)
         return cls.from_stream(genome)
@@ -196,11 +126,6 @@ class GenomeAssembly:
         length_val = self.contigs.lengths[idx]
         return self.contigs.seqs[offset_val : offset_val + length_val]
 
-    @property
-    def rammappy_index(self) -> Index | None:
-        r"""Most recently cached `rammappy.Index` if one has been built, else `None`."""
-        return next(reversed(self._rammappy_indices.values()), None)
-
     def get_rammappy_index(self, *, k: int = 15, w: int = 10, threads: int = 1) -> Index:
         r"""Lazily build and return a thread-safe `(k, w)`-keyed cached `rammappy.Index` for the assembly.
 
@@ -217,8 +142,17 @@ class GenomeAssembly:
         if (idx := self._rammappy_indices.get(key)) is None:
             with self._index_lock:
                 if (idx := self._rammappy_indices.get(key)) is None:
+                    mv = memoryview(self.contigs.seqs)
+                    entries = [
+                        (cid, mv[o : o + ln])
+                        for cid, o, ln in zip(
+                            self.contigs.ids.tolist(),
+                            self.contigs.offsets.tolist(),
+                            self.contigs.lengths.tolist(),
+                        )
+                    ]
                     idx = Index.build(
-                        [(rec.id, rec.seq) for rec in self.contigs],
+                        entries,
                         k=key[0],
                         w=key[1],
                         threads=threads,
@@ -227,11 +161,28 @@ class GenomeAssembly:
         return idx
 
     @classmethod
+    def _from_records(cls, id_bytes: bytes, recs: list[Record]) -> Self:
+        r"""Construct a `GenomeAssembly` from parsed `rammappy.Record` items."""
+        if not recs:
+            return cls(id_bytes, Sequences.empty())
+
+        ids = np.array([r.name for r in recs], dtype=np.bytes_)
+        lengths = np.array([len(r) for r in recs], dtype=np.int32)
+        offsets = offsets_from_lengths(lengths)
+
+        total_bp = int(offsets[-1]) + int(lengths[-1])
+        seqs = np.empty(total_bp, dtype=np.uint8)
+        mv = memoryview(seqs)
+        for r, o, ln in zip(recs, offsets.tolist(), lengths.tolist()):
+            mv[o : o + ln] = r
+        return cls(id_bytes, Sequences(ids, seqs, offsets, lengths))
+
+    @classmethod
     def from_file(cls, filepath: str | Path) -> Self:
         r"""Load a genome assembly from a FASTA file path.
 
-        Supports plain `.fasta` / `.fa` / `.fna` files as well as compressed
-        `.gz`, `.bz2`, and `.xz` files.
+        Delegates plain `.fasta` / `.fa` / `.fna` and `.gz` files directly to `rammappy.FastxReader`
+        in Rust, and streams `.bz2` and `.xz` files via Python stdlib decompressors.
 
         Args:
             filepath (str | Path): Path to the target FASTA file.
@@ -241,20 +192,29 @@ class GenomeAssembly:
 
         Raises:
             NotImplementedError: If the file format or compression extension is unsupported.
+            FileNotFoundError: If `filepath` does not exist on disk.
         """
         filepath = Path(filepath)
         if not (m := cls._SEQUENCE_FILE_REGEX.search(filepath.name)):
             raise NotImplementedError(f"Unsupported format: {filepath}")
+        if not filepath.is_file():
+            raise FileNotFoundError(filepath)
 
-        with cls._OPENERS.get(m.group("compression"), open)(filepath, mode="rb") as handle:
-            return cls.from_stream(handle, filepath.name.removesuffix(m.group()).encode("utf-8"))
+        id_bytes = filepath.name.removesuffix(m.group()).encode("utf-8")
+        comp = m.group("compression")
+        if comp is None or comp == "gz":
+            with FastxReader(filepath) as reader:
+                return cls._from_records(id_bytes, list(reader))
+
+        with cls._OPENERS[comp](filepath, mode="rb") as handle:
+            return cls.from_stream(handle, id_bytes)
 
     @classmethod
     def from_stream(cls, handle: IO[bytes], id_: bytes | str | None = None) -> Self:
-        r"""Load a genome assembly from an open binary stream.
+        r"""Load a genome assembly directly from an open binary FASTA stream.
 
         Args:
-            handle (IO[bytes]): Open binary FASTA stream handle.
+            handle (IO[bytes]): Open binary FASTA stream handle (closed before returning).
             id_ (bytes | str | None): Custom assembly identifier. If None, derived from
                 handle name or defaults to `b"unknown"`.
 
@@ -262,19 +222,10 @@ class GenomeAssembly:
             GenomeAssembly: Loaded [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly] instance.
         """
         raw_id: bytes | str = id_ if id_ is not None else getattr(handle, "name", b"unknown")
-        with FastaReader(handle) as records:
-            return cls.from_records(raw_id, records)
+        id_bytes = raw_id.encode("utf-8") if isinstance(raw_id, str) else bytes(raw_id)
+        try:
+            raw_bytes = handle.read()
+        finally:
+            handle.close()
 
-    @classmethod
-    def from_records(cls, id_: bytes | str, records: Iterable[SeqRecord]) -> Self:
-        r"""Construct a [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly] from sequence records.
-
-        Args:
-            id_ (bytes | str): Genome assembly byte or string identifier.
-            records (Iterable[SeqRecord]): Iterable of [`SeqRecord`][kaptive.core.seq.SeqRecord] objects.
-
-        Returns:
-            GenomeAssembly: Constructed [`GenomeAssembly`][kaptive.core.genome.GenomeAssembly] instance.
-        """
-        id_bytes = id_.encode("utf-8") if isinstance(id_, str) else bytes(id_)
-        return cls(id_bytes, Sequences.from_records(records))
+        return cls._from_records(id_bytes, parse_fasta_bytes(raw_bytes))

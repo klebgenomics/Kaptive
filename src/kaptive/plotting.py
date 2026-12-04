@@ -14,57 +14,131 @@ Classes:
     [`LocusComparisonPlotter`][kaptive.plotting.LocusComparisonPlotter]: Plotter for multi-locus comparison graphs.
 """
 
+from __future__ import annotations
+
 import zlib
 from abc import ABC
 from collections import defaultdict
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, ClassVar
 
 import numpy as np
 import numpy.typing as npt
-import plotly.express as px
 import plotly.graph_objects as go
 
 from kaptive.compare import LocusComparisons
 from kaptive.core._numba import njit
-from kaptive.core.interval import Intervals
 from kaptive.serotyping import GeneState, SerotypingResult
+
+_PALETTE_TUPLE: tuple[str, ...] = (
+    "#AA0DFE",
+    "#3283FE",
+    "#85660D",
+    "#782AB6",
+    "#565656",
+    "#1C8356",
+    "#16FF32",
+    "#F7E1A0",
+    "#E2E2E2",
+    "#1CBE4F",
+    "#C4451C",
+    "#DEA0FD",
+    "#FE00FA",
+    "#325A9B",
+    "#FEAF16",
+    "#F8A19F",
+    "#90AD1C",
+    "#F6222E",
+    "#1CFFCE",
+    "#2ED9FF",
+    "#B10DA1",
+    "#C075A6",
+    "#FC1CBF",
+    "#B00068",
+    "#FBE426",
+    "#FA0087",
+)
+_PALETTE_HEX: npt.NDArray[np.str_] = np.array(_PALETTE_TUPLE, dtype="<U7")
+_PALETTE_HEX.flags.writeable = False
+
+_PALETTE_RGB: npt.NDArray[np.uint8] = np.array(
+    [(int(h[1:3], 16), int(h[3:5], 16), int(h[5:7], 16)) for h in _PALETTE_TUPLE],
+    dtype=np.uint8,
+)
+_PALETTE_RGB.flags.writeable = False
+
+_STATE_NAMES_ARR: npt.NDArray[np.str_] = np.array([s.name for s in GeneState], dtype=np.str_)
+_STATE_NAMES_ARR.flags.writeable = False
+
+_GENE_ANCHOR_FRACS: npt.NDArray[np.float64] = np.array((0.1, 0.3, 0.5, 0.7, 0.9), dtype=np.float64)
+_GENE_ANCHOR_FRACS.flags.writeable = False
+
+_RIBBON_SPINE_FRACS: npt.NDArray[np.float64] = np.array((0.25, 0.50, 0.75), dtype=np.float64)
+_RIBBON_SPINE_FRACS.flags.writeable = False
+
+
+def _concat_str_arrays(*parts: str | npt.NDArray[np.str_]) -> npt.NDArray[np.str_]:
+    r"""Vectorized elementwise concatenation across NumPy `<U` string arrays and scalar string literals."""
+    acc: npt.NDArray[np.str_] = np.asarray(parts[0], dtype=np.str_)
+    for part in parts[1:]:
+        acc = np.strings.add(acc, part)
+    return acc
 
 
 # Classes --------------------------------------------------------------------------------------------------------------
+@dataclass(frozen=True, slots=True)
 class BasePlotter(ABC):
     r"""Abstract base plotter providing common color palette and layout helpers.
 
     Attributes:
-        PALETTE: Categorical color palette used for cluster and gene styling.
+        PALETTE: Read-only `<U7` hex color array used for cluster and gene styling.
+        PALETTE_RGB: Read-only `(26, 3)` `uint8` RGB color lookup table matching `PALETTE`.
     """
 
-    PALETTE = px.colors.qualitative.Alphabet
+    PALETTE: ClassVar[npt.NDArray[np.str_]] = _PALETTE_HEX
+    PALETTE_RGB: ClassVar[npt.NDArray[np.uint8]] = _PALETTE_RGB
 
     @classmethod
-    def _get_cluster_color(cls, cluster_id_or_name: int | str) -> str:
+    def _get_cluster_color(cls, cluster_id_or_name: int | str | np.integer[Any]) -> str:
         r"""Get a deterministic hex color for a given cluster ID or name.
 
         Args:
-            cluster_id_or_name (int | str): Cluster integer ID or string identifier.
+            cluster_id_or_name (int | str | np.integer[Any]): Cluster integer ID or string identifier.
 
         Returns:
             str: Hexadecimal color string.
         """
         if isinstance(cluster_id_or_name, (int, np.integer)):
-            if cluster_id_or_name < 0:
+            cid = int(cluster_id_or_name)
+            if cid < 0:
                 return "#D3D3D3"
-            idx = cluster_id_or_name % len(cls.PALETTE)
+            idx = cid % len(cls.PALETTE)
         else:
-            idx = zlib.crc32(str(cluster_id_or_name).encode()) % len(cls.PALETTE)
-        return cls.PALETTE[idx]
+            idx = zlib.crc32(str(cluster_id_or_name).encode("utf-8")) % len(cls.PALETTE)
+        return str(cls.PALETTE[idx])
+
+    @classmethod
+    def _cluster_colors(cls, keys: Sequence[Any] | npt.NDArray[Any]) -> npt.NDArray[np.str_]:
+        r"""Vectorized mapping from cluster IDs or names to `<U7` hex color strings."""
+        arr = np.asarray(keys)
+        if arr.size == 0:
+            return np.empty(0, dtype="<U7")
+        if arr.dtype.kind in ("i", "u"):
+            return np.where(arr < 0, "#D3D3D3", cls.PALETTE[arr % len(cls.PALETTE)])
+        uniq_keys, inv = np.unique(arr, return_inverse=True)
+        uniq_colors = np.array(
+            [cls._get_cluster_color(k.decode("utf-8") if isinstance(k, bytes) else str(k)) for k in uniq_keys.tolist()],
+            dtype="<U7",
+        )
+        return uniq_colors[inv]
 
     @classmethod
     def _hex_to_rgb(cls, hex_col: str) -> tuple[int, int, int]:
         r"""Convert a hex color string into an RGB integer tuple.
 
         Args:
-            hex_col (str): Hexadecimal color string (e.g. '#FF0000').
+            hex_col (str): Hexadecimal color string (e.g. `'#FF0000'`).
 
         Returns:
             tuple[int, int, int]: RGB color tuple.
@@ -73,36 +147,6 @@ class BasePlotter(ABC):
         if len(hex_col) == 6:
             return (int(hex_col[0:2], 16), int(hex_col[2:4], 16), int(hex_col[4:6], 16))
         return (128, 128, 128)
-
-    @classmethod
-    def _generate_gene_coordinates(
-        cls,
-        starts: np.ndarray,
-        ends: np.ndarray,
-        strands: np.ndarray,
-        y_positions: np.ndarray,
-        head_lens: np.ndarray,
-        is_rect: np.ndarray | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
-        r"""Generate 2D polygon vertex coordinates for drawing gene glyphs.
-
-        Delegates to
-        [`GeneGlyphPlotter._generate_gene_coordinates`][kaptive.plotting.GeneGlyphPlotter._generate_gene_coordinates].
-
-        Args:
-            starts (np.ndarray): Gene start coordinates.
-            ends (np.ndarray): Gene end coordinates.
-            strands (np.ndarray): Gene strand orientations (+1 for forward, -1 for reverse).
-            y_positions (np.ndarray): Baseline Y-axis positions for genes.
-            head_lens (np.ndarray): Arrowhead lengths.
-            is_rect (np.ndarray | None): Boolean mask specifying rectangular rendering per gene.
-
-        Returns:
-            tuple[np.ndarray, np.ndarray]: X and Y coordinate matrices of shape (N, 9).
-        """
-        return GeneGlyphPlotter._generate_gene_coordinates(
-            starts, ends, strands, y_positions, head_lens, is_rect=is_rect
-        )
 
     @classmethod
     def _apply_standard_layout(
@@ -138,6 +182,7 @@ class BasePlotter(ABC):
         fig.update_layout(**layout_kwargs)
 
 
+@dataclass(frozen=True, slots=True)
 class GeneStyleManager:
     r"""Manages visual attributes (colors, opacities, stroke styles) for gene states.
 
@@ -148,15 +193,15 @@ class GeneStyleManager:
     STATE_NAMES: ClassVar[dict[int, str]] = {s.value: s.name for s in GeneState}
 
     @classmethod
-    def get_state_style(cls, state: int | GeneState | str, dark_mode: bool = False) -> dict[str, Any]:
+    def get_state_style(cls, state: int | GeneState | str | np.integer[Any], dark_mode: bool = False) -> dict[str, Any]:
         r"""Get Plotly line and opacity style dict for a given gene state.
 
         Args:
-            state (int | GeneState | str): GeneState value, integer, or name.
+            state (int | GeneState | str | np.integer[Any]): GeneState value, integer, or name.
             dark_mode (bool): Whether dark theme line colors should be used.
 
         Returns:
-            dict[str, Any]: Dictionary containing 'opacity' (float) and 'line' (dict).
+            dict[str, Any]: Dictionary containing `'opacity'` (`float`) and `'line'` (`dict`).
         """
         if isinstance(state, GeneState):
             st_val = state.value
@@ -178,38 +223,39 @@ class GeneStyleManager:
         return styles.get(st_val, dict(opacity=1.0, line=dict(width=1, dash="solid", color=line_color)))
 
 
+@dataclass(frozen=True, slots=True)
 class GeneGlyphPlotter:
     r"""Component for generating and rendering gene polygon glyphs and hover markers in Plotly figures."""
 
     @classmethod
     def _generate_gene_coordinates(
         cls,
-        starts: np.ndarray,
-        ends: np.ndarray,
-        strands: np.ndarray,
-        y_positions: np.ndarray,
-        head_lens: np.ndarray,
-        is_rect: np.ndarray | None = None,
-    ) -> tuple[np.ndarray, np.ndarray]:
+        starts: npt.NDArray[Any],
+        ends: npt.NDArray[Any],
+        strands: npt.NDArray[Any],
+        y_positions: npt.NDArray[np.float64],
+        head_lens: npt.NDArray[np.float64],
+        is_rect: npt.NDArray[np.bool_] | None = None,
+    ) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]:
         r"""Generate 2D polygon vertex coordinates for drawing gene glyphs.
 
         Computes 8-vertex directional arrow polygons (or 5-vertex rectangular boxes if `is_rect` is set)
         for vectorized rendering in Plotly scatter traces.
 
         Args:
-            starts (np.ndarray): Gene start coordinates.
-            ends (np.ndarray): Gene end coordinates.
-            strands (np.ndarray): Gene strand orientations (+1 for forward, -1 for reverse).
-            y_positions (np.ndarray): Baseline Y-axis positions for genes.
-            head_lens (np.ndarray): Arrowhead lengths.
-            is_rect (np.ndarray | None): Boolean mask specifying rectangular rendering per gene.
+            starts (npt.NDArray[Any]): Gene start coordinates.
+            ends (npt.NDArray[Any]): Gene end coordinates.
+            strands (npt.NDArray[Any]): Gene strand orientations (+1 for forward, -1 for reverse).
+            y_positions (npt.NDArray[np.float64]): Baseline Y-axis positions for genes.
+            head_lens (npt.NDArray[np.float64]): Arrowhead lengths.
+            is_rect (npt.NDArray[np.bool_] | None): Boolean mask specifying rectangular rendering per gene.
 
         Returns:
-            tuple[np.ndarray, np.ndarray]: X and Y coordinate matrices of shape (N, 9).
+            tuple[npt.NDArray[np.float64], npt.NDArray[np.float64]]: X and Y coordinate matrices of shape `(N, 9)`.
         """
-        N = len(starts)
-        x_coords = np.full((N, 9), np.nan, dtype=np.float64)
-        y_coords = np.full((N, 9), np.nan, dtype=np.float64)
+        n_genes = len(starts)
+        x_coords = np.full((n_genes, 9), np.nan, dtype=np.float64)
+        y_coords = np.full((n_genes, 9), np.nan, dtype=np.float64)
 
         if is_rect is not None and np.any(is_rect):
             s = starts[is_rect]
@@ -226,29 +272,26 @@ class GeneGlyphPlotter:
             y_coords[is_rect, 3] = y + 0.2
             y_coords[is_rect, 4] = y - 0.2
 
-        if is_rect is not None:
-            is_arrow = ~is_rect
-        else:
-            is_arrow = np.ones(N, dtype=bool)
-
+        is_arrow = ~is_rect if is_rect is not None else np.ones(n_genes, dtype=bool)
         is_fwd = is_arrow & (strands >= 0)
         is_rev = is_arrow & (strands < 0)
 
         if np.any(is_fwd):
             s, e, hl, y = starts[is_fwd], ends[is_fwd], head_lens[is_fwd], y_positions[is_fwd]
+            neck = np.maximum(s, e - hl)
             x_coords[is_fwd, 0] = s
-            x_coords[is_fwd, 1] = np.maximum(s, e - hl)
-            x_coords[is_fwd, 2] = np.maximum(s, e - hl)
+            x_coords[is_fwd, 1] = neck
+            x_coords[is_fwd, 2] = neck
             x_coords[is_fwd, 3] = e
-            x_coords[is_fwd, 4] = np.maximum(s, e - hl)
-            x_coords[is_fwd, 5] = np.maximum(s, e - hl)
+            x_coords[is_fwd, 4] = neck
+            x_coords[is_fwd, 5] = neck
             x_coords[is_fwd, 6] = s
             x_coords[is_fwd, 7] = s
 
             y_coords[is_fwd, 0] = y - 0.2
             y_coords[is_fwd, 1] = y - 0.2
             y_coords[is_fwd, 2] = y - 0.3
-            y_coords[is_fwd, 3] = y + 0.0
+            y_coords[is_fwd, 3] = y
             y_coords[is_fwd, 4] = y + 0.3
             y_coords[is_fwd, 5] = y + 0.2
             y_coords[is_fwd, 6] = y + 0.2
@@ -256,19 +299,20 @@ class GeneGlyphPlotter:
 
         if np.any(is_rev):
             s, e, hl, y = starts[is_rev], ends[is_rev], head_lens[is_rev], y_positions[is_rev]
+            neck = np.minimum(e, s + hl)
             x_coords[is_rev, 0] = e
-            x_coords[is_rev, 1] = np.minimum(e, s + hl)
-            x_coords[is_rev, 2] = np.minimum(e, s + hl)
+            x_coords[is_rev, 1] = neck
+            x_coords[is_rev, 2] = neck
             x_coords[is_rev, 3] = s
-            x_coords[is_rev, 4] = np.minimum(e, s + hl)
-            x_coords[is_rev, 5] = np.minimum(e, s + hl)
+            x_coords[is_rev, 4] = neck
+            x_coords[is_rev, 5] = neck
             x_coords[is_rev, 6] = e
             x_coords[is_rev, 7] = e
 
             y_coords[is_rev, 0] = y - 0.2
             y_coords[is_rev, 1] = y - 0.2
             y_coords[is_rev, 2] = y - 0.3
-            y_coords[is_rev, 3] = y + 0.0
+            y_coords[is_rev, 3] = y
             y_coords[is_rev, 4] = y + 0.3
             y_coords[is_rev, 5] = y + 0.2
             y_coords[is_rev, 6] = y + 0.2
@@ -280,30 +324,30 @@ class GeneGlyphPlotter:
     def render(
         cls,
         fig: go.Figure,
-        starts: np.ndarray,
-        ends: np.ndarray,
-        strands: np.ndarray,
-        y_positions: np.ndarray,
+        starts: npt.NDArray[Any],
+        ends: npt.NDArray[Any],
+        strands: npt.NDArray[Any],
+        y_positions: npt.NDArray[np.float64],
         cluster_keys: Sequence[Any] | npt.NDArray[Any],
-        states: np.ndarray | None,
-        hover_texts: Sequence[str],
+        states: npt.NDArray[Any] | None,
+        hover_texts: Sequence[str] | npt.NDArray[np.str_],
         legend_names: Sequence[str] | npt.NDArray[np.str_] | None = None,
         dark_mode: bool = False,
         seen_clusters: set[str] | None = None,
         showlegend: bool = True,
     ) -> set[str]:
-        r"""Render gene glyph polygons and invisible hover markers onto a Plotly figure.
+        r"""Render gene glyph polygons and multi-anchor interior hover markers onto a Plotly figure.
 
         Args:
             fig (go.Figure): Target Plotly figure.
-            starts (np.ndarray): Gene start X-coordinates.
-            ends (np.ndarray): Gene end X-coordinates.
-            strands (np.ndarray): Gene strands (+1 or -1).
-            y_positions (np.ndarray): Baseline Y-coordinates.
-            cluster_keys (Sequence[Any]): Cluster identifiers for color lookup.
-            states (np.ndarray | None): Array of GeneState values per gene.
-            hover_texts (Sequence[str]): Formatted hover text strings per gene.
-            legend_names (Sequence[str] | None): Optional custom legend entry names per gene.
+            starts (npt.NDArray[Any]): Gene start X-coordinates.
+            ends (npt.NDArray[Any]): Gene end X-coordinates.
+            strands (npt.NDArray[Any]): Gene strands (+1 or -1).
+            y_positions (npt.NDArray[np.float64]): Baseline Y-coordinates.
+            cluster_keys (Sequence[Any] | npt.NDArray[Any]): Cluster identifiers for color lookup.
+            states (npt.NDArray[Any] | None): Array of GeneState values per gene.
+            hover_texts (Sequence[str] | npt.NDArray[np.str_]): Formatted hover text strings per gene.
+            legend_names (Sequence[str] | npt.NDArray[np.str_] | None): Optional custom legend entry names per gene.
             dark_mode (bool): Whether dark theme styling is enabled.
             seen_clusters (set[str] | None): Set of cluster legend names already rendered.
             showlegend (bool): Whether legend entries should be displayed.
@@ -311,62 +355,49 @@ class GeneGlyphPlotter:
         Returns:
             set[str]: Updated set of cluster legend names.
         """
-        N = len(starts)
-        if N == 0:
+        n_genes = len(starts)
+        if n_genes == 0:
             return seen_clusters or set()
 
         if seen_clusters is None:
             seen_clusters = set()
 
         if states is None:
-            states = np.zeros(N, dtype=np.int8)
+            states = np.zeros(n_genes, dtype=np.int8)
 
-        # Shape logic: rectangle for PARTIAL/TRUNCATED, arrow for NORMAL/NOVEL
         is_rect = ~((states == GeneState.NORMAL.value) | (states == GeneState.NOVEL.value))
-
         lengths = ends - starts
         head_lens = np.minimum(lengths * 0.3, 400.0)
-
         x_coords, y_coords = cls._generate_gene_coordinates(
             starts, ends, strands, y_positions, head_lens, is_rect=is_rect
         )
 
-        if legend_names is None:
-            leg_list = []
-            for ck in cluster_keys:
-                if isinstance(ck, bytes):
-                    ck_val: Any = ck.decode()
-                else:
-                    ck_val = ck
-                if isinstance(ck_val, (int, np.integer)):
-                    leg_list.append(f"Cluster {ck_val}" if ck_val >= 0 else "Unique")
-                else:
-                    leg_list.append(str(ck_val))
+        ck_arr = np.asarray(cluster_keys)
+        hover_colors = BasePlotter._cluster_colors(ck_arr)
+
+        if legend_names is not None:
+            leg_arr = np.asarray(legend_names, dtype=np.str_)
+        elif ck_arr.dtype.kind in ("i", "u"):
+            leg_arr = np.where(ck_arr >= 0, np.strings.add("Cluster ", ck_arr.astype(np.str_)), "Unique")
+        elif ck_arr.dtype.kind == "S":
+            leg_arr = np.strings.decode(ck_arr, "utf-8")
         else:
-            leg_list = list(legend_names)
+            leg_arr = ck_arr.astype(np.str_)
 
-        # Group genes by (legend_name, cluster_key, state)
-        traces_data = defaultdict(list)
-        for i in range(N):
-            ck = cluster_keys[i]
-            if isinstance(ck, bytes):
-                ck = ck.decode()
-            traces_data[(leg_list[i], ck, states[i])].append(i)
+        traces_data: defaultdict[tuple[str, str, int], list[int]] = defaultdict(list)
+        for i, (leg_name, col_hex, st_val) in enumerate(zip(leg_arr.tolist(), hover_colors.tolist(), states.tolist())):
+            traces_data[(leg_name, col_hex, int(st_val))].append(i)
 
-        for (leg_name, ck, st), idxs in traces_data.items():
-            x_vals = x_coords[idxs].flatten().tolist()
-            y_vals = y_coords[idxs].flatten().tolist()
-
-            color = BasePlotter._get_cluster_color(ck)
+        for (leg_name, color, st), idxs in traces_data.items():
+            idx_arr = np.array(idxs, dtype=np.int32)
             style = GeneStyleManager.get_state_style(st, dark_mode=dark_mode)
-
             show_leg = showlegend and (leg_name not in seen_clusters)
             seen_clusters.add(leg_name)
 
             fig.add_trace(
                 go.Scatter(
-                    x=x_vals,
-                    y=y_vals,
+                    x=x_coords[idx_arr].ravel(),
+                    y=y_coords[idx_arr].ravel(),
                     mode="lines",
                     fill="toself",
                     fillcolor=color,
@@ -379,27 +410,20 @@ class GeneGlyphPlotter:
                 )
             )
 
-        # Add invisible hover markers
-        cx = ((starts + ends) / 2.0).tolist()
-        cy = y_positions.tolist()
-
-        hover_colors = []
-        for ck in cluster_keys:
-            if isinstance(ck, bytes):
-                ck_val_c: Any = ck.decode()
-            else:
-                ck_val_c = ck
-            hover_colors.append(BasePlotter._get_cluster_color(ck_val_c))
+        # Multi-anchor interior hover points spanning each gene body (pure NumPy arrays)
+        hx = (starts[:, None] + (ends - starts)[:, None] * _GENE_ANCHOR_FRACS).ravel()
+        hy = np.repeat(y_positions, len(_GENE_ANCHOR_FRACS))
+        hover_texts_arr = np.asarray(hover_texts, dtype=np.str_)
 
         fig.add_trace(
             go.Scatter(
-                x=cx,
-                y=cy,
+                x=hx,
+                y=hy,
                 mode="markers",
                 marker=dict(size=1, color="rgba(0,0,0,0)"),
-                text=list(hover_texts),
+                text=np.repeat(hover_texts_arr, len(_GENE_ANCHOR_FRACS)),
                 hoverinfo="text",
-                hoverlabel=dict(bgcolor=hover_colors),
+                hoverlabel=dict(bgcolor=np.repeat(hover_colors, len(_GENE_ANCHOR_FRACS))),
                 showlegend=False,
             )
         )
@@ -407,6 +431,7 @@ class GeneGlyphPlotter:
         return seen_clusters
 
 
+@dataclass(frozen=True, slots=True)
 class LocusBackbonePlotter:
     r"""Component for rendering horizontal locus backbone lines in Plotly figures."""
 
@@ -414,8 +439,8 @@ class LocusBackbonePlotter:
     def render(
         cls,
         fig: go.Figure,
-        x_coords: list[float | None] | np.ndarray,
-        y_coords: list[float | None] | np.ndarray,
+        x_coords: Sequence[float | None] | npt.NDArray[np.float64],
+        y_coords: Sequence[float | None] | npt.NDArray[np.float64],
         line_width: int = 2,
         dark_mode: bool = False,
     ) -> None:
@@ -423,16 +448,16 @@ class LocusBackbonePlotter:
 
         Args:
             fig (go.Figure): Target Plotly figure.
-            x_coords (list[float | None] | np.ndarray): X coordinates of backbone segments.
-            y_coords (list[float | None] | np.ndarray): Y coordinates of backbone segments.
+            x_coords (Sequence[float | None] | npt.NDArray[np.float64]): X coordinates of backbone segments.
+            y_coords (Sequence[float | None] | npt.NDArray[np.float64]): Y coordinates of backbone segments.
             line_width (int): Stroke width of the backbone line. Defaults to 2.
             dark_mode (bool): Whether dark mode theme colors should be used. Defaults to False.
         """
         line_color = "white" if dark_mode else "gray"
         fig.add_trace(
             go.Scatter(
-                x=list(x_coords),
-                y=list(y_coords),
+                x=x_coords,
+                y=y_coords,
                 mode="lines",
                 line=dict(color=line_color, width=line_width),
                 hoverinfo="none",
@@ -441,27 +466,13 @@ class LocusBackbonePlotter:
         )
 
 
+@dataclass(frozen=True, slots=True)
 class SerotypingResultPlotter(BasePlotter):
     r"""Plotter for visualising single-locus serotyping results.
 
     Generates interactive Plotly diagrams illustrating gene hit locations, locus contig
     backbones, gene state annotations, and detailed hover metadata.
     """
-
-    STATE_NAMES: ClassVar[dict[int, str]] = GeneStyleManager.STATE_NAMES
-
-    @classmethod
-    def _get_state_styles(cls, dark_mode: bool = False) -> dict[int, dict[str, Any]]:
-        r"""Get line and opacity style mappings for gene states.
-
-        Args:
-            dark_mode (bool): Whether dark mode palette styles should be used. Defaults to False.
-
-        Returns:
-            dict[int, dict[str, Any]]: Dictionary mapping [`GeneState`][kaptive.serotyping.GeneState] values
-                to Plotly line and opacity style dicts.
-        """
-        return {st: GeneStyleManager.get_state_style(st, dark_mode) for st in cls.STATE_NAMES}
 
     def __call__(self, result: SerotypingResult, dark_mode: bool = False) -> go.Figure:
         r"""Render an interactive Plotly diagram for a serotyping result.
@@ -473,147 +484,66 @@ class SerotypingResultPlotter(BasePlotter):
         Returns:
             go.Figure: Interactive Plotly figure displaying locus gene layout and metadata.
         """
-        # Filter for genes inside the locus
         mask = result.gene_hits.is_inside
         genes = result.gene_hits[mask]
         states = result.gene_states[mask]
         identities = result.protein_identities[mask]
-        expected_positions = genes.expected_positions
 
-        N = len(genes)
-        if N == 0:
+        n_genes = len(genes)
+        if n_genes == 0:
             return go.Figure()
 
-        # Determine which piece each gene belongs to
-        piece_indices = np.zeros(N, dtype=np.int32)
-        max_overlaps = np.zeros(N, dtype=np.int32) - 1
-        n_pieces = len(result.locus_pieces)
-        for i in range(n_pieces):
-            p_ctg = result.locus_pieces.ctg_indices[i]
-            p_s = result.locus_pieces.starts[i]
-            p_e = result.locus_pieces.ends[i]
-
-            same_ctg = genes.t_indices == p_ctg
-            overlap_starts = np.maximum(genes.t_starts, p_s)
-            overlap_ends = np.minimum(genes.t_ends, p_e)
-            overlaps = np.maximum(0, overlap_ends - overlap_starts)
-
-            better_overlap = same_ctg & (overlaps > max_overlaps)
-            piece_indices[better_overlap] = i
-            max_overlaps[better_overlap] = overlaps[better_overlap]
-
-        # Calculate piece order based on expected positions
-        piece_mean_pos = np.zeros(n_pieces, dtype=np.float64)
-
-        for i in range(n_pieces):
-            in_piece = piece_indices == i
-            if not np.any(in_piece):
-                continue
-
-            expected_mask = in_piece & genes.is_expected
-            if np.any(expected_mask):
-                piece_mean_pos[i] = np.mean(expected_positions[expected_mask])
-            else:
-                piece_mean_pos[i] = np.mean(expected_positions[in_piece])
-
-        piece_order = np.argsort(piece_mean_pos).astype(np.int32)
-
-        # Use Intervals to vectorise the layout geometry
-        genes_intervals = Intervals(genes.t_starts, genes.t_ends, genes.strands)
-        arranged_intervals = genes_intervals.arrange(
-            piece_indices,
-            piece_order,
-            result.locus_pieces.starts,
-            result.locus_pieces.ends,
-            result.locus_pieces.strands,
+        arranged_intervals, piece_plot_starts, piece_plot_ends = result.locus_pieces.arrange_intervals(
+            genes.t_intervals,
+            ctg_indices=genes.t_indices,
         )
-
         plot_starts = arranged_intervals.starts
         plot_ends = arranged_intervals.ends
         plot_strands = arranged_intervals.strands
 
-        piece_plot_starts = np.zeros(n_pieces, dtype=np.int32)
-        piece_plot_ends = np.zeros(n_pieces, dtype=np.int32)
-        gap = 500
-        current_x = 0
-        for i in piece_order:
-            p_len = result.locus_pieces.ends[i] - result.locus_pieces.starts[i]
-            piece_plot_starts[i] = current_x
-            piece_plot_ends[i] = current_x + p_len
-            current_x += p_len + gap
-
         fig = go.Figure()
 
-        # Add contig backbone via LocusBackbonePlotter
-        piece_x: list[float | None] = []
-        piece_y: list[float | None] = []
-        tick_vals: list[float] = []
-        tick_text: list[str] = []
-
-        for i in piece_order:
-            p_s = piece_plot_starts[i]
-            p_e = piece_plot_ends[i]
-            piece_x.extend([p_s, p_e, None])
-            piece_y.extend([0, 0, None])
-
-            ctg_name = result.locus_seqs.ids[i].decode("utf-8")
-            parts = ctg_name.split("_")
-            orient = result.locus_pieces.strands[i]
-
-            if len(parts) >= 4 and parts[-1] == "0":
-                name = "_".join(parts[:-3])
-                start = parts[-3]
-                end = parts[-2]
-                if orient == 1:
-                    label = f"{name}:{start}-{end}"
-                else:
-                    label = f"{name}:{end}-{start}"
-            else:
-                label = ctg_name
-
-            tick_vals.append((p_s + p_e) / 2.0)
-            tick_text.append(label)
-
-        LocusBackbonePlotter.render(fig, piece_x, piece_y, line_width=4, dark_mode=dark_mode)
-
-        # Prepare hover texts
-        cluster_names = (
-            np.strings.decode(genes.cluster_names, "utf-8")
-            if len(genes.cluster_names) > 0
-            else np.empty(0, dtype=np.str_)
+        n_pieces = len(piece_plot_starts)
+        nan_col = np.full(n_pieces, np.nan, dtype=np.float64)
+        zero_col = np.zeros(n_pieces, dtype=np.float64)
+        piece_x = np.column_stack((piece_plot_starts.astype(np.float64), piece_plot_ends.astype(np.float64), nan_col))
+        piece_y = np.column_stack((zero_col, zero_col, nan_col))
+        tick_vals = (piece_plot_starts + piece_plot_ends) * 0.5
+        tick_text = (
+            np.strings.decode(result.locus_seqs.ids[:n_pieces], "utf-8") if n_pieces > 0 else np.empty(0, dtype=np.str_)
         )
-        gene_ids = np.strings.decode(genes.gene_ids, "utf-8") if len(genes.gene_ids) > 0 else np.empty(0, dtype=np.str_)
-        product_descs = (
-            np.strings.decode(genes.product_descriptions, "utf-8")
-            if len(genes.product_descriptions) > 0
-            else np.empty(0, dtype=np.str_)
+
+        LocusBackbonePlotter.render(fig, piece_x.ravel(), piece_y.ravel(), line_width=4, dark_mode=dark_mode)
+
+        cluster_names = np.strings.decode(genes.cluster_names, "utf-8")
+        gene_ids = np.strings.decode(genes.gene_ids, "utf-8")
+        product_descs = np.strings.decode(genes.product_descriptions, "utf-8")
+        strands_text = np.where(genes.strands > 0, "+", "-")
+        state_idx = np.clip(states, 0, len(_STATE_NAMES_ARR) - 1)
+
+        hover_texts = _concat_str_arrays(
+            "<b>Gene:</b> ",
+            gene_ids,
+            "<br><b>Cluster:</b> ",
+            cluster_names,
+            "<br><b>Location:</b> ",
+            genes.t_starts.astype(np.str_),
+            "-",
+            genes.t_ends.astype(np.str_),
+            " (",
+            strands_text,
+            ")<br><b>Coverage:</b> ",
+            np.strings.mod("%.1f", genes.coverages),
+            "%<br><b>Identity:</b> ",
+            np.strings.mod("%.1f", identities),
+            "%<br><b>State:</b> ",
+            _STATE_NAMES_ARR[state_idx],
+            "<br><b>Product:</b> ",
+            product_descs,
         )
-        strands_text = ["+" if st > 0 else "-" for st in genes.strands]
 
-        hover_texts = [
-            f"<b>Gene:</b> {g}<br>"
-            f"<b>Cluster:</b> {c}<br>"
-            f"<b>Location:</b> {start}-{end} ({strand})<br>"
-            f"<b>Coverage:</b> {cov:.1f}%<br>"
-            f"<b>Identity:</b> {ident:.1f}%<br>"
-            f"<b>State:</b> {GeneStyleManager.STATE_NAMES.get(int(s), 'NORMAL')}<br>"
-            f"<b>Product:</b> {d}"
-            for g, c, start, end, strand, cov, ident, s, d in zip(
-                gene_ids,
-                cluster_names,
-                genes.t_starts,
-                genes.t_ends,
-                strands_text,
-                genes.coverages,
-                identities,
-                states,
-                product_descs,
-            )
-        ]
+        y_positions = np.zeros(n_genes, dtype=np.float64)
 
-        y_positions = np.zeros(N, dtype=np.float64)
-
-        # Render gene glyphs & hover markers via GeneGlyphPlotter
         GeneGlyphPlotter.render(
             fig=fig,
             starts=plot_starts,
@@ -644,6 +574,7 @@ class SerotypingResultPlotter(BasePlotter):
         return fig
 
 
+@dataclass(frozen=True, slots=True)
 class LocusComparisonPlotter(BasePlotter):
     r"""Plotter for multi-locus comparative synteny maps.
 
@@ -653,16 +584,18 @@ class LocusComparisonPlotter(BasePlotter):
 
     @staticmethod
     @njit(cache=True, nogil=True)
-    def _connected_components(n: int, edges_u: np.ndarray, edges_v: np.ndarray) -> np.ndarray:
+    def _connected_components(
+        n: int, edges_u: npt.NDArray[np.int32], edges_v: npt.NDArray[np.int32]
+    ) -> npt.NDArray[np.int32]:
         r"""Compute connected components of a gene homology graph using disjoint-set union-find.
 
         Args:
             n (int): Total number of genes (nodes).
-            edges_u (np.ndarray): 1D array of query gene indices (edges source).
-            edges_v (np.ndarray): 1D array of target gene indices (edges target).
+            edges_u (npt.NDArray[np.int32]): 1D array of query gene indices (edges source).
+            edges_v (npt.NDArray[np.int32]): 1D array of target gene indices (edges target).
 
         Returns:
-            np.ndarray: Component cluster ID assignment array of shape (n,).
+            npt.NDArray[np.int32]: Component cluster ID assignment array of shape `(n,)`.
         """
         parent = np.arange(n, dtype=np.int32)
 
@@ -692,14 +625,14 @@ class LocusComparisonPlotter(BasePlotter):
         return parent
 
     @staticmethod
-    def _calculate_alignment_offsets(comparisons: LocusComparisons) -> np.ndarray:
+    def _calculate_alignment_offsets(comparisons: LocusComparisons) -> npt.NDArray[np.int32]:
         r"""Calculate horizontal X-axis offsets to align syntenic gene regions across loci.
 
         Args:
             comparisons (LocusComparisons): Multi-locus comparison result container.
 
         Returns:
-            np.ndarray: 1D array of integer X-axis offsets for each locus.
+            npt.NDArray[np.int32]: 1D array of integer X-axis offsets for each locus.
         """
         n_loci = len(comparisons.locus_lengths)
         offsets = np.zeros(n_loci, dtype=np.float64)
@@ -723,16 +656,13 @@ class LocusComparisonPlotter(BasePlotter):
 
             q_idx = comparisons.edges.global_query_indices[mask]
             t_idx = comparisons.edges.global_target_indices[mask]
-
             prev_i = comparisons.edges.query_locus_indices[mask][0]
 
             q_starts = comparisons.gene_intervals.starts[q_idx]
             t_starts = comparisons.gene_intervals.starts[t_idx]
-
             shifts = (q_starts + offsets[prev_i]) - t_starts
             offsets[i] = np.median(shifts)
 
-        # Normalize so the minimum coordinate is 0
         min_coords = []
         for i in range(n_loci):
             l_start = comparisons.locus_offsets[i]
@@ -771,10 +701,9 @@ class LocusComparisonPlotter(BasePlotter):
             return go.Figure()
 
         if offsets is None:
-            if align_loci:
-                calculated_offsets = self._calculate_alignment_offsets(comparisons)
-            else:
-                calculated_offsets = np.zeros(n_loci, dtype=np.int32)
+            calculated_offsets = (
+                self._calculate_alignment_offsets(comparisons) if align_loci else np.zeros(n_loci, dtype=np.int32)
+            )
         else:
             calculated_offsets = np.asarray(offsets, dtype=np.int32)
 
@@ -787,12 +716,9 @@ class LocusComparisonPlotter(BasePlotter):
         # 1. Build Graph and cluster (connected components)
         if len(edges) > 0:
             labels = self._connected_components(total_genes, edges.global_query_indices, edges.global_target_indices)
-
-            # Find which clusters are actually non-singletons (Components with >1 nodes)
             unique, counts = np.unique(labels, return_counts=True)
             singleton_labels = unique[counts == 1]
-            is_singleton = np.isin(labels, singleton_labels)
-            labels[is_singleton] = -1
+            labels[np.isin(labels, singleton_labels)] = -1
         else:
             labels = np.full(total_genes, -1, dtype=np.int32)
 
@@ -800,71 +726,71 @@ class LocusComparisonPlotter(BasePlotter):
 
         # 2. Extract spatial arrays
         global_to_locus = np.repeat(np.arange(n_loci, dtype=np.int32), comparisons.locus_lengths)
-
         starts = comparisons.gene_intervals.starts + calculated_offsets[global_to_locus]
         ends = comparisons.gene_intervals.ends + calculated_offsets[global_to_locus]
         strands = comparisons.gene_intervals.strands
 
         y_positions = -np.arange(n_loci, dtype=np.float64) * 2.0
-        decoded_locus_names = np.strings.decode(comparisons.locus_names, "utf-8").tolist()
-        decoded_gene_names = np.strings.decode(comparisons.gene_names, "utf-8").tolist()
-        decoded_gene_descs = np.strings.decode(comparisons.gene_descriptions, "utf-8").tolist()
+        decoded_locus_names = np.strings.decode(comparisons.locus_names, "utf-8")
+        decoded_gene_names = np.strings.decode(comparisons.gene_names, "utf-8")
+        decoded_gene_descs = np.strings.decode(comparisons.gene_descriptions, "utf-8")
 
-        # 3. Plot Backbones using LocusBackbonePlotter
-        backbone_x: list[float | None] = []
-        backbone_y: list[float | None] = []
-        for i in range(n_loci):
-            l_start = comparisons.locus_offsets[i]
-            l_len = comparisons.locus_lengths[i]
-            if l_len > 0:
-                min_x = np.min(starts[l_start : l_start + l_len])
-                max_x = np.max(ends[l_start : l_start + l_len])
-                backbone_x.extend([min_x, max_x, None])
-                backbone_y.extend([y_positions[i], y_positions[i], None])
+        # 3. Plot Backbones via vectorized reduceat
+        non_empty_loci = np.flatnonzero(comparisons.locus_lengths > 0)
+        if len(non_empty_loci) > 0:
+            ne_offsets = comparisons.locus_offsets[non_empty_loci]
+            min_starts = np.minimum.reduceat(starts, ne_offsets).astype(np.float64)
+            max_ends = np.maximum.reduceat(ends, ne_offsets).astype(np.float64)
+            ne_y = y_positions[non_empty_loci]
+            nan_col = np.full(len(non_empty_loci), np.nan, dtype=np.float64)
+            backbone_x = np.column_stack((min_starts, max_ends, nan_col))
+            backbone_y = np.column_stack((ne_y, ne_y, nan_col))
+            LocusBackbonePlotter.render(fig, backbone_x.ravel(), backbone_y.ravel(), line_width=2, dark_mode=dark_mode)
 
-        if backbone_x:
-            LocusBackbonePlotter.render(fig, backbone_x, backbone_y, line_width=2, dark_mode=dark_mode)
-
-        # 4. Add Homology Links (Polygons with opacity binning)
+        # 4. Add Homology Links (Polygons with opacity binning + multi-anchor spine hover)
         if len(edges) > 0:
-            link_mask = np.ones(len(edges), dtype=bool)
-            if not show_all_links:
-                link_mask = edges.target_locus_indices == edges.query_locus_indices + 1
+            link_mask = (
+                np.ones(len(edges), dtype=bool)
+                if show_all_links
+                else (edges.target_locus_indices == edges.query_locus_indices + 1)
+            )
 
             q_idx = edges.global_query_indices[link_mask]
             t_idx = edges.global_target_indices[link_mask]
             pidents = edges.alignments.pidents[link_mask]
 
             if len(q_idx) > 0:
-                # Opacity binning via digitize
-                min_pid, max_pid = np.min(pidents), np.max(pidents)
+                min_pid, max_pid = float(np.min(pidents)), float(np.max(pidents))
                 if max_pid > min_pid:
-                    bins = np.linspace(min_pid, max_pid, 6)  # 5 bins
+                    bins = np.linspace(min_pid, max_pid, 6)
                     binned_idxs = np.digitize(pidents, bins[1:], right=True)
                 else:
                     binned_idxs = np.zeros(len(pidents), dtype=np.int32)
 
                 q_starts, q_ends = starts[q_idx], ends[q_idx]
                 t_starts, t_ends = starts[t_idx], ends[t_idx]
-
                 q_y = y_positions[global_to_locus[q_idx]] - 0.2
                 t_y = y_positions[global_to_locus[t_idx]] + 0.2
                 link_labels = labels[q_idx]
 
-                unique_groups = defaultdict(list)
-                for e in range(len(q_idx)):
-                    unique_groups[(link_labels[e], binned_idxs[e])].append(e)
+                unique_groups: defaultdict[tuple[int, int], list[int]] = defaultdict(list)
+                for e, (lbl_val, bin_val) in enumerate(zip(link_labels.tolist(), binned_idxs.tolist())):
+                    unique_groups[(int(lbl_val), int(bin_val))].append(e)
 
                 for (cluster_id, bin_idx), e_idxs in unique_groups.items():
                     color = self._get_cluster_color(cluster_id)
-                    rgb = self._hex_to_rgb(color)
+                    if cluster_id < 0:
+                        r_c, g_c, b_c = (211, 211, 211)
+                    else:
+                        rgb_row = self.PALETTE_RGB[cluster_id % len(self.PALETTE_RGB)]
+                        r_c, g_c, b_c = int(rgb_row[0]), int(rgb_row[1]), int(rgb_row[2])
                     opacity = 0.4 + (bin_idx * 0.15)
-                    rgba = f"rgba({rgb[0]}, {rgb[1]}, {rgb[2]}, {opacity:.2f})"
+                    rgba = f"rgba({r_c}, {g_c}, {b_c}, {opacity:.2f})"
 
-                    n_e = len(e_idxs)
+                    e_arr = np.array(e_idxs, dtype=np.int32)
+                    n_e = len(e_arr)
                     x_poly = np.full((n_e, 6), np.nan, dtype=np.float64)
                     y_poly = np.full((n_e, 6), np.nan, dtype=np.float64)
-                    e_arr = np.array(e_idxs, dtype=np.int32)
 
                     x_poly[:, 0] = q_starts[e_arr]
                     x_poly[:, 1] = q_ends[e_arr]
@@ -882,8 +808,8 @@ class LocusComparisonPlotter(BasePlotter):
 
                     fig.add_trace(
                         go.Scatter(
-                            x=x_poly.flatten().tolist(),
-                            y=y_poly.flatten().tolist(),
+                            x=x_poly.ravel(),
+                            y=y_poly.ravel(),
                             mode="lines",
                             fill="toself",
                             fillcolor=rgba,
@@ -894,28 +820,38 @@ class LocusComparisonPlotter(BasePlotter):
                         )
                     )
 
-                    # 4.5 Add Invisible Hover Markers for Links
-                    cx = (q_starts[e_arr] + q_ends[e_arr] + t_starts[e_arr] + t_ends[e_arr]) / 4.0
-                    cy = (q_y[e_arr] + t_y[e_arr]) / 2.0
+                    q_sub = q_idx[e_arr]
+                    t_sub = t_idx[e_arr]
+                    q_mid = (q_starts[e_arr] + q_ends[e_arr]) * 0.5
+                    t_mid = (t_starts[e_arr] + t_ends[e_arr]) * 0.5
+                    lx = (q_mid[:, None] + (t_mid - q_mid)[:, None] * _RIBBON_SPINE_FRACS).ravel()
+                    ly = (q_y[e_arr, None] + (t_y[e_arr] - q_y[e_arr])[:, None] * _RIBBON_SPINE_FRACS).ravel()
 
-                    link_texts = [
-                        (
-                            f"<b>Query:</b> {decoded_locus_names[global_to_locus[q_idx[i]]]} "
-                            f"({starts[q_idx[i]]}-{ends[q_idx[i]]})<br>"
-                            f"<b>Target:</b> {decoded_locus_names[global_to_locus[t_idx[i]]]} "
-                            f"({starts[t_idx[i]]}-{ends[t_idx[i]]})<br>"
-                            f"<b>Identity:</b> {pidents[i]:.1f}%"
-                        )
-                        for i in e_idxs
-                    ]
+                    link_texts = _concat_str_arrays(
+                        "<b>Query:</b> ",
+                        decoded_locus_names[global_to_locus[q_sub]],
+                        " (",
+                        starts[q_sub].astype(np.str_),
+                        "-",
+                        ends[q_sub].astype(np.str_),
+                        ")<br><b>Target:</b> ",
+                        decoded_locus_names[global_to_locus[t_sub]],
+                        " (",
+                        starts[t_sub].astype(np.str_),
+                        "-",
+                        ends[t_sub].astype(np.str_),
+                        ")<br><b>Identity:</b> ",
+                        np.strings.mod("%.1f", pidents[e_arr]),
+                        "%",
+                    )
 
                     fig.add_trace(
                         go.Scatter(
-                            x=cx.tolist(),
-                            y=cy.tolist(),
+                            x=lx,
+                            y=ly,
                             mode="markers",
                             marker=dict(size=1, color="rgba(0,0,0,0)"),
-                            text=link_texts,
+                            text=np.repeat(link_texts, len(_RIBBON_SPINE_FRACS)),
                             hoverinfo="text",
                             hoverlabel=dict(bgcolor=color),
                             legendgroup=name,
@@ -928,16 +864,25 @@ class LocusComparisonPlotter(BasePlotter):
         states_arr = (
             comparisons.gene_states if comparisons.gene_states is not None else np.zeros(total_genes, dtype=np.int8)
         )
+        state_idx = np.clip(states_arr, 0, len(_STATE_NAMES_ARR) - 1)
+        cluster_str = np.where(labels >= 0, labels.astype(np.str_), "Unique")
 
-        cluster_hover_texts = [
-            f"<b>Locus:</b> {decoded_locus_names[global_to_locus[i]]}<br>"
-            f"<b>Gene:</b> {decoded_gene_names[i]}<br>"
-            f"<b>Product:</b> {decoded_gene_descs[i]}<br>"
-            f"<b>Coordinates:</b> {starts[i]}-{ends[i]}<br>"
-            f"<b>State:</b> {GeneStyleManager.STATE_NAMES.get(int(states_arr[i]), 'NORMAL')}<br>"
-            f"<b>Cluster:</b> {labels[i] if labels[i] >= 0 else 'Unique'}"
-            for i in range(total_genes)
-        ]
+        cluster_hover_texts = _concat_str_arrays(
+            "<b>Locus:</b> ",
+            decoded_locus_names[global_to_locus],
+            "<br><b>Gene:</b> ",
+            decoded_gene_names,
+            "<br><b>Product:</b> ",
+            decoded_gene_descs,
+            "<br><b>Coordinates:</b> ",
+            starts.astype(np.str_),
+            "-",
+            ends.astype(np.str_),
+            "<br><b>State:</b> ",
+            _STATE_NAMES_ARR[state_idx],
+            "<br><b>Cluster:</b> ",
+            cluster_str,
+        )
 
         GeneGlyphPlotter.render(
             fig=fig,
@@ -955,7 +900,7 @@ class LocusComparisonPlotter(BasePlotter):
             fig=fig,
             yaxis=dict(
                 tickmode="array",
-                tickvals=y_positions.tolist(),
+                tickvals=y_positions,
                 ticktext=decoded_locus_names,
                 showgrid=False,
                 zeroline=False,

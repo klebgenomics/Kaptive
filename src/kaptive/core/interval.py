@@ -3,7 +3,7 @@ r"""Genomic interval representation, strand orientations, and vectorized Structu
 This module provides discrete coordinate intervals via [`Interval`][kaptive.core.interval.Interval],
 strand representations via [`Strand`][kaptive.core.interval.Strand], and high-performance,
 vectorized interval collections via [`Intervals`][kaptive.core.interval.Intervals].
-Includes JIT-compiled Numba kernels for 1D spatial/sequential clustering and overlap culling.
+Includes JIT-compiled Numba kernels for 1D spatial clustering and overlap culling.
 """
 
 from __future__ import annotations
@@ -136,49 +136,6 @@ class Interval:
         """
         return self.__add__(other)
 
-    def shift(self, x: int, y: int | None = None) -> Interval:
-        r"""Shift interval coordinates by fixed distances.
-
-        Args:
-            x (int): Distance to shift the start coordinate.
-            y (int | None): Distance to shift the end coordinate. If None, defaults to `x`.
-
-        Returns:
-            Interval: A new shifted [`Interval`][kaptive.core.interval.Interval].
-        """
-        return Interval(self.start + x, self.end + (y if y is not None else x), self.strand)
-
-    def expand(self, left: int, right: int, clip_length: int | None = None) -> Interval:
-        r"""Expand or shrink the interval by specified base-pair amounts.
-
-        Args:
-            left (int): Amount to extend start leftward (subtract from `start`).
-            right (int): Amount to extend end rightward (add to `end`).
-            clip_length (int | None): Maximum boundary constraint length.
-
-        Returns:
-            Interval: A new expanded [`Interval`][kaptive.core.interval.Interval].
-        """
-        new_start = max(0, self.start - left)
-        new_end = self.end + right
-        if clip_length is not None:
-            new_end = min(new_end, clip_length)
-
-        return Interval(new_start, new_end, self.strand)
-
-    def reverse_complement(self, length: int | None = None) -> Interval:
-        r"""Calculate the mirrored coordinates of the interval on the opposite strand.
-
-        Args:
-            length (int | None): Total length of parent sequence. If None, defaults to `end`.
-
-        Returns:
-            Interval: Mirrored [`Interval`][kaptive.core.interval.Interval] on opposite strand.
-        """
-        if length is None:
-            length = self.end
-        return Interval(length - self.end, length - self.start, Strand(self.strand * -1))
-
     @classmethod
     def from_match(cls, item: Match[Any], strand: Strand = Strand.UNSTRANDED) -> Interval:
         r"""Create an [`Interval`][kaptive.core.interval.Interval] from a regular expression match object.
@@ -269,25 +226,18 @@ IntervalLike: TypeAlias = slice | int | Match[Any] | Interval
 class Intervals(RecordContainer[Interval]):
     r"""A high-performance Structure-of-Arrays (SoA) collection of genomic intervals.
 
-    Stores starts, ends, strands, and original tracking indices as parallel 1D NumPy arrays
+    Stores starts, ends, and strands as parallel 1D NumPy arrays
     for memory-efficient vectorized operations and Numba spatial algorithms.
 
     Attributes:
         starts (npt.NDArray[np.int32]): 1D array of 0-based start coordinates.
         ends (npt.NDArray[np.int32]): 1D array of 0-based end coordinates.
         strands (npt.NDArray[np.int8]): 1D array of strand values (+1, -1, 0).
-        original_indices (npt.NDArray[np.int32] | None): 1D array tracking original item indices.
     """
 
     starts: npt.NDArray[np.int32]
     ends: npt.NDArray[np.int32]
     strands: npt.NDArray[np.int8]
-    original_indices: npt.NDArray[np.int32] | None = None
-
-    def __post_init__(self) -> None:
-        r"""Initialize default `original_indices` array if not explicitly supplied."""
-        if self.original_indices is None:
-            object.__setattr__(self, "original_indices", np.arange(len(self.starts), dtype=np.int32))
 
     @classmethod
     def empty(cls) -> Self:
@@ -300,29 +250,6 @@ class Intervals(RecordContainer[Interval]):
             np.empty(0, dtype=np.int32),
             np.empty(0, dtype=np.int32),
             np.empty(0, dtype=np.int8),
-            np.empty(0, dtype=np.int32),
-        )
-
-    @classmethod
-    def from_intervals(cls, intervals: Iterable[Interval]) -> Intervals:
-        r"""Construct an [`Intervals`][kaptive.core.interval.Intervals] collection from individual intervals.
-
-        Args:
-            intervals (Iterable[Interval]): Iterable of [`Interval`][kaptive.core.interval.Interval] instances.
-
-        Returns:
-            Intervals: Vectorized [`Intervals`][kaptive.core.interval.Intervals] collection.
-        """
-        # OPTIMIZATION: Fast C-level list comprehension + zip extraction
-        data = [(i.start, i.end, i.strand) for i in intervals]
-        if not data:
-            return cls.empty()
-
-        start_vals, end_vals, strand_vals = zip(*data, strict=False)
-        return cls(
-            np.array(start_vals, dtype=np.int32),
-            np.array(end_vals, dtype=np.int32),
-            np.array(strand_vals, dtype=np.int8),
         )
 
     def __len__(self) -> int:
@@ -332,30 +259,6 @@ class Intervals(RecordContainer[Interval]):
             int: Total interval count.
         """
         return len(self.starts)
-
-    def to_dict(self) -> dict[str, list[int]]:
-        r"""Serialize the interval batch into a dictionary of python lists.
-
-        Returns:
-            dict[str, list[int]]: Dictionary containing `'starts'`, `'ends'`, and `'strands'`.
-        """
-        return {"starts": self.starts.tolist(), "ends": self.ends.tolist(), "strands": self.strands.tolist()}
-
-    @classmethod
-    def from_dict(cls, d: dict[str, Any]) -> Self:
-        r"""Deserialize an [`Intervals`][kaptive.core.interval.Intervals] collection from a dictionary.
-
-        Args:
-            d (dict): Dictionary with `'starts'`, `'ends'`, and `'strands'` keys.
-
-        Returns:
-            Intervals: Restored [`Intervals`][kaptive.core.interval.Intervals] collection.
-        """
-        return cls(
-            np.array(d["starts"], dtype=np.int32),
-            np.array(d["ends"], dtype=np.int32),
-            np.array(d["strands"], dtype=np.int8),
-        )
 
     @overload
     def __getitem__(self, item: ScalarIndex) -> Interval: ...
@@ -387,7 +290,6 @@ class Intervals(RecordContainer[Interval]):
             self.starts[item],
             self.ends[item],
             self.strands[item],
-            self.original_indices[item] if self.original_indices is not None else None,
         )
 
     @classmethod
@@ -410,9 +312,6 @@ class Intervals(RecordContainer[Interval]):
             np.concatenate([b.starts for b in batches_list]),
             np.concatenate([b.ends for b in batches_list]),
             np.concatenate([b.strands for b in batches_list]),
-            np.concatenate([b.original_indices for b in batches_list])
-            if batches_list[0].original_indices is not None
-            else None,
         )
 
     def shift(
@@ -439,7 +338,6 @@ class Intervals(RecordContainer[Interval]):
             np.asarray(new_starts, dtype=np.int32),
             np.asarray(new_ends, dtype=np.int32),
             self.strands,
-            self.original_indices,
         )
 
     def cull_overlaps(
@@ -501,40 +399,6 @@ class Intervals(RecordContainer[Interval]):
 
         order = np.lexsort((self.ends, self.starts, group_by_arr)).astype(np.int32)
         return _cluster_kernel(self.starts, self.ends, group_by_arr, tolerance, order)
-
-    def cluster_sequential(
-        self,
-        tolerance: int = 0,
-        group_by: npt.NDArray[np.integer] | None = None,
-        enforce_strand: bool = False,
-    ) -> npt.NDArray[np.int32]:
-        r"""Perform index-based sequential clustering independent of physical base-pair distance.
-
-        Args:
-            tolerance (int): Maximum allowed intervening item count. Defaults to 0.
-            group_by (npt.NDArray[np.integer] | None): Grouping array (e.g. contig ID).
-            enforce_strand (bool): If True, restricts clustering to identical strands.
-
-        Returns:
-            npt.NDArray[np.int32]: 1D array of cluster IDs parallel to original intervals.
-        """
-        n = len(self)
-        if n == 0:
-            return np.empty(0, dtype=np.int32)
-
-        if group_by is None:
-            group_by_arr = np.zeros(n, dtype=np.int32)
-        else:
-            group_by_arr = np.asarray(group_by, dtype=np.int32)
-
-        indices = self.original_indices if self.original_indices is not None else np.zeros(n, dtype=np.int32)
-
-        if enforce_strand:
-            order = np.lexsort((indices, self.strands, group_by_arr)).astype(np.int32)
-        else:
-            order = np.lexsort((indices, group_by_arr)).astype(np.int32)
-
-        return _cluster_by_index_kernel(indices, group_by_arr, self.strands, tolerance, enforce_strand, order)
 
     def arrange(
         self,
@@ -598,7 +462,7 @@ class Intervals(RecordContainer[Interval]):
                 new_ends[mask] = offset + (p_e - g_s)
                 new_strands[mask] = -g_str
 
-        return Intervals(new_starts, new_ends, new_strands, self.original_indices)
+        return Intervals(new_starts, new_ends, new_strands)
 
 
 # Kernels --------------------------------------------------------------------------------------------------------------
@@ -643,62 +507,6 @@ def _cluster_kernel(
             curr_cluster += 1
             curr_e = e
             curr_g = g
-
-        cluster_ids[idx] = curr_cluster
-
-    return cluster_ids
-
-
-@njit(cache=True, nogil=True)
-def _cluster_by_index_kernel(
-    indices: npt.NDArray[np.int32],
-    groups: npt.NDArray[np.int32],
-    strands: npt.NDArray[np.int8],
-    tolerance: int,
-    enforce_strand: bool,
-    order: npt.NDArray[np.int32],
-) -> npt.NDArray[np.int32]:
-    r"""Numba-accelerated 1D index-based clustering.
-
-    Args:
-        indices (npt.NDArray[np.int32]): Original item tracking indices.
-        groups (npt.NDArray[np.int32]): Grouping identifiers array.
-        strands (npt.NDArray[np.int8]): Strand orientations (+1, -1, 0).
-        tolerance (int): Maximum allowed intervening item count.
-        enforce_strand (bool): Whether to enforce identical strands.
-        order (npt.NDArray[np.int32]): Sorted order index array.
-
-    Returns:
-        npt.NDArray[np.int32]: Cluster IDs parallel to original intervals.
-    """
-    n = len(indices)
-    cluster_ids = np.empty(n, dtype=np.int32)
-    if n == 0:
-        return cluster_ids
-
-    curr_cluster = 0
-    first_idx = order[0]
-    curr_i = indices[first_idx]
-    curr_g = groups[first_idx]
-    curr_st = strands[first_idx]
-    cluster_ids[first_idx] = curr_cluster
-
-    for i in range(1, n):
-        idx = order[i]
-        val_i = indices[idx]
-        g = groups[idx]
-        st = strands[idx]
-
-        same_group = g == curr_g
-        same_strand = (st == curr_st) if enforce_strand else True
-
-        if same_group and same_strand and (abs(val_i - curr_i) <= tolerance + 1):
-            curr_i = max(curr_i, val_i)
-        else:
-            curr_cluster += 1
-            curr_i = val_i
-            curr_g = g
-            curr_st = st
 
         cluster_ids[idx] = curr_cluster
 

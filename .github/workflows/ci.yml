@@ -9,6 +9,7 @@ on:
     # Run exhaustive all-loci cross-validation across all official databases weekly (Monday 03:00 UTC)
     - cron: "0 3 * * 1"
   workflow_dispatch:
+  workflow_call:
 
 jobs:
   test:
@@ -48,10 +49,8 @@ jobs:
 
       - name: Run decentralized database & LOLO integration tests
         if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
-        continue-on-error: true
         run: uv run --no-sync pytest --integration
 
       - name: Run exhaustive all-loci database & LOLO validation
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-        continue-on-error: true
         run: uv run --no-sync pytest --integration --all-loci

@@ -9,7 +9,7 @@ strand manipulations using [`Strand`][kaptive.core.interval.Strand].
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import Any, NamedTuple, Self, overload
@@ -18,8 +18,13 @@ import numpy as np
 import numpy.typing as npt
 from rammappy import MappingBatch
 
-from kaptive.core._numba import njit
-from kaptive.core.collections import BatchIndex, RaggedArrayContainer, RecordContainer, ScalarIndex
+from kaptive.core.collections import (
+    BatchIndex,
+    RaggedArrayContainer,
+    RecordContainer,
+    ScalarIndex,
+    offsets_from_lengths,
+)
 from kaptive.core.interval import Intervals, Strand
 
 
@@ -57,15 +62,6 @@ class CigarOp(IntEnum):
     EQ = 7  # Sequence match
     X = 8  # Sequence mismatch
     B = 9  # Backwards compatibility
-
-    @property
-    def char(self) -> str:
-        r"""Single-character string representation of the CIGAR operation.
-
-        Returns:
-            str: Single character such as `'M'`, `'I'`, or `'D'`.
-        """
-        return "MIDNSHP=XB"[self.value]
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,9 +149,7 @@ class Cigars(RaggedArrayContainer[npt.NDArray[np.uint32]]):
             return self.empty()
 
         new_lengths = self.lengths[indices]
-        new_offsets = np.zeros(len(new_lengths), dtype=np.int32)
-        if len(new_lengths) > 1:
-            np.cumsum(new_lengths[:-1], out=new_offsets[1:])
+        new_offsets = offsets_from_lengths(new_lengths)
 
         total_ops = int(np.sum(new_lengths))
         if total_ops == 0:
@@ -193,20 +187,7 @@ class Cigars(RaggedArrayContainer[npt.NDArray[np.uint32]]):
         if not batches_list:
             return cls.empty()
         lengths = np.concatenate([b.lengths for b in batches_list])
-        offsets = np.zeros(len(lengths), dtype=np.int32)
-        if len(lengths) > 1:
-            np.cumsum(lengths[:-1], out=offsets[1:])
-        return cls(np.concatenate([b.data for b in batches_list]), offsets, lengths)
-
-    def swap_sides(self) -> Cigars:
-        r"""Return a new Cigars batch with Insertion (I) and Deletion (D) operations swapped.
-
-        This is used when swapping the query and target roles of an alignment.
-
-        Returns:
-            Cigars: A new [`Cigars`][kaptive.core.alignment.Cigars] batch with I and D operations swapped.
-        """
-        return Cigars(_swap_cigar_kernel(self.data), self.offsets, self.lengths)
+        return cls(np.concatenate([b.data for b in batches_list]), offsets_from_lengths(lengths), lengths)
 
     @classmethod
     def from_lists(cls, cigar_lists: list[npt.NDArray[np.uint32]]) -> Cigars:
@@ -221,10 +202,7 @@ class Cigars(RaggedArrayContainer[npt.NDArray[np.uint32]]):
         if not cigar_lists:
             return cls.empty()
         lengths = np.array([len(c) for c in cigar_lists], dtype=np.int32)
-        offsets = np.zeros(len(lengths), dtype=np.int32)
-        if len(lengths) > 1:
-            np.cumsum(lengths[:-1], out=offsets[1:])
-        return cls(np.concatenate(cigar_lists), offsets, lengths)
+        return cls(np.concatenate(cigar_lists), offsets_from_lengths(lengths), lengths)
 
 
 class Alignment(NamedTuple):
@@ -419,14 +397,18 @@ class Alignments(RecordContainer[Alignment]):
         q_lengths_by_query: npt.NDArray[np.int32],
         t_names_dict: npt.NDArray[np.bytes_],
         batch: MappingBatch,
+        *,
+        read_tags: bool = True,
     ) -> Self:
-        r"""Construct an Alignments batch zero-copy from a `rammappy.MappingBatch`.
+        r"""Construct an Alignments batch from a `rammappy.MappingBatch`.
 
         Args:
             q_names_dict (npt.NDArray[np.bytes_]): Query byte-name dictionary indexed by `batch.query_ids`.
             q_lengths_by_query (npt.NDArray[np.int32]): Query sequence lengths indexed by `batch.query_ids`.
             t_names_dict (npt.NDArray[np.bytes_]): Target byte-name dictionary indexed by `batch.target_ids`.
             batch (MappingBatch): CSR/SoA mapping batch returned by `rammappy.Aligner.map_batch`.
+            read_tags (bool): Whether to inspect optional `cs`/`md` tags on `batch`. Set to `False` when
+                `do_cs=False, do_md=False` to avoid PyO3 wrapper allocations. Defaults to `True`.
 
         Returns:
             Alignments: Vectorized [`Alignments`][kaptive.core.alignment.Alignments] batch.
@@ -437,21 +419,25 @@ class Alignments(RecordContainer[Alignment]):
 
         q_name_ids = np.asarray(batch.query_ids, dtype=np.int32)
         t_name_ids = np.asarray(batch.target_ids, dtype=np.int32)
-        cigar_offsets = np.asarray(batch.cigar_offsets, dtype=np.int64)
+        cigar_u64 = np.frombuffer(batch.cigar_offsets, dtype=np.uint64)
         cigar_data = np.asarray(batch.cigar_data, dtype=np.uint32)
         cigars = Cigars(
             data=cigar_data,
-            offsets=cigar_offsets[:-1].astype(np.int32),
-            lengths=np.diff(cigar_offsets).astype(np.int32),
+            offsets=cigar_u64[:-1].astype(np.int32),
+            lengths=(cigar_u64[1:] - cigar_u64[:-1]).astype(np.int32),
         )
 
-        first_hit = batch[int(q_name_ids[0])][0]
-        cs_arr: npt.NDArray[np.bytes_] | None = (
-            np.array([m.cs or b"" for q in batch for m in q], dtype=np.bytes_) if first_hit.cs is not None else None
-        )
-        md_arr: npt.NDArray[np.bytes_] | None = (
-            np.array([m.md or b"" for q in batch for m in q], dtype=np.bytes_) if first_hit.md is not None else None
-        )
+        if read_tags:
+            first_hit = batch[int(q_name_ids[0])][0]
+            cs_arr: npt.NDArray[np.bytes_] | None = (
+                np.array([m.cs or b"" for q in batch for m in q], dtype=np.bytes_) if first_hit.cs is not None else None
+            )
+            md_arr: npt.NDArray[np.bytes_] | None = (
+                np.array([m.md or b"" for q in batch for m in q], dtype=np.bytes_) if first_hit.md is not None else None
+            )
+        else:
+            cs_arr = None
+            md_arr = None
 
         return cls(
             q_name_ids=q_name_ids,
@@ -480,99 +466,6 @@ class Alignments(RecordContainer[Alignment]):
         )
 
     @classmethod
-    def from_mapping_iterators(cls, queries: Sequence[tuple[bytes, int]], iterators: Iterable[Any]) -> Self:
-        r"""Construct an Alignments batch from mapping iterators.
-
-        Args:
-            queries (Sequence[tuple[bytes, int]]): Sequence of query tuples `(query_name_bytes, query_length)`.
-            iterators (Iterable[Any]): Iterable of mapping hit iterators (`rammappy.align.MappingIterator`).
-
-        Returns:
-            Alignments: Vectorized [`Alignments`][kaptive.core.alignment.Alignments] batch.
-        """
-        ql, qs, qe, tl, ts, te, st, bl, ml, nm, sc, mq = [], [], [], [], [], [], [], [], [], [], [], []
-        ip, isu, isp, div, cs_list, md_list = [], [], [], [], [], []
-        cigar_lists = []
-        qn_ids, tn_ids = [], []
-        q_names_map: dict[bytes, int] = {}
-        t_names_map: dict[bytes, int] = {}
-        q_names_list: list[bytes] = []
-        t_names_list: list[bytes] = []
-
-        for (q_name_raw, q_length), it in zip(queries, iterators):
-            q_name = bytes(q_name_raw)
-            if q_name not in q_names_map:
-                q_names_map[q_name] = len(q_names_list)
-                q_names_list.append(q_name)
-            q_id = q_names_map[q_name]
-            for h in it:
-                t_name = bytes(h.target_name)
-                if t_name not in t_names_map:
-                    t_names_map[t_name] = len(t_names_list)
-                    t_names_list.append(t_name)
-                t_id = t_names_map[t_name]
-                qn_ids.append(q_id)
-                ql.append(q_length)
-                qs.append(h.query_start)
-                qe.append(h.query_end)
-                tn_ids.append(t_id)
-                tl.append(h.target_len)
-                ts.append(h.target_start)
-                te.append(h.target_end)
-                st.append(int(h.strand))
-                bl.append(h.block_len)
-                ml.append(h.matches)
-                nm.append(h.edit_distance)
-                sc.append(h.score)
-                mq.append(h.mapq)
-
-                ip.append(h.is_primary)
-                isu.append(h.is_supplementary)
-                isp.append(h.is_spliced)
-                div.append(h.divergence)
-                cs_list.append(h.cs)
-                md_list.append(h.md)
-
-                cigar_bytes = h.cigar
-                if cigar_bytes:
-                    cigar_lists.append(parse_cigar_string(cigar_bytes))
-                else:
-                    cigar_lists.append(np.empty(0, dtype=np.uint32))
-        if not qn_ids:
-            return cls.empty()
-
-        q_dict_arr = np.array(q_names_list, dtype=np.bytes_)
-        q_dict_arr.flags.writeable = False
-        t_dict_arr = np.array(t_names_list, dtype=np.bytes_)
-        t_dict_arr.flags.writeable = False
-
-        return cls(
-            q_name_ids=np.array(qn_ids, dtype=np.int32),
-            q_names_dict=q_dict_arr,
-            q_lengths=np.array(ql, dtype=np.int32),
-            q_starts=np.array(qs, dtype=np.int32),
-            q_ends=np.array(qe, dtype=np.int32),
-            t_name_ids=np.array(tn_ids, dtype=np.int32),
-            t_names_dict=t_dict_arr,
-            t_lengths=np.array(tl, dtype=np.int32),
-            t_starts=np.array(ts, dtype=np.int32),
-            t_ends=np.array(te, dtype=np.int32),
-            strands=np.array(st, dtype=np.int8),
-            lengths=np.array(bl, dtype=np.int32),
-            matches=np.array(ml, dtype=np.int32),
-            mismatches=np.array(nm, dtype=np.int32),
-            scores=np.array(sc, dtype=np.int32),
-            qualities=np.array(mq, dtype=np.uint8),
-            cigars=Cigars.from_lists(cigar_lists),
-            is_primary=np.array(ip, dtype=bool),
-            is_supplementary=np.array(isu, dtype=bool),
-            is_spliced=np.array(isp, dtype=bool),
-            divergence=np.array(div, dtype=np.float64),
-            cs=np.array([x or b"" for x in cs_list], dtype=np.bytes_) if any(x is not None for x in cs_list) else None,
-            md=np.array([x or b"" for x in md_list], dtype=np.bytes_) if any(x is not None for x in md_list) else None,
-        )
-
-    @classmethod
     def concat(cls, batches: Iterable[Self]) -> Self:
         r"""Concatenate multiple Alignments objects into a single larger batch.
 
@@ -589,44 +482,55 @@ class Alignments(RecordContainer[Alignment]):
         if not batches_list:
             raise ValueError("Cannot concatenate an empty iterable of batches")
 
-        q_names_map: dict[bytes, int] = {}
-        q_names_list: list[bytes] = []
-        t_names_map: dict[bytes, int] = {}
-        t_names_list: list[bytes] = []
-        new_q_ids: list[npt.NDArray[np.int32]] = []
-        new_t_ids: list[npt.NDArray[np.int32]] = []
+        first_q_dict = batches_list[0].q_names_dict
+        if all(b.q_names_dict is first_q_dict for b in batches_list[1:]):
+            q_dict_arr = first_q_dict
+            q_name_ids_arr = np.concatenate([b.q_name_ids for b in batches_list])
+        else:
+            q_names_map: dict[bytes, int] = {}
+            q_names_list: list[bytes] = []
+            new_q_ids: list[npt.NDArray[np.int32]] = []
+            for b in batches_list:
+                q_remap = np.empty(len(b.q_names_dict), dtype=np.int32)
+                for i, raw_name in enumerate(b.q_names_dict.tolist()):
+                    name = bytes(raw_name)
+                    if name not in q_names_map:
+                        q_names_map[name] = len(q_names_list)
+                        q_names_list.append(name)
+                    q_remap[i] = q_names_map[name]
+                new_q_ids.append(q_remap[b.q_name_ids])
+            q_dict_arr = np.array(q_names_list, dtype=np.bytes_) if q_names_list else np.empty(0, dtype="S1")
+            q_dict_arr.flags.writeable = False
+            q_name_ids_arr = np.concatenate(new_q_ids)
 
-        for b in batches_list:
-            q_remap = np.empty(len(b.q_names_dict), dtype=np.int32)
-            for i, raw_name in enumerate(b.q_names_dict.tolist()):
-                name = bytes(raw_name)
-                if name not in q_names_map:
-                    q_names_map[name] = len(q_names_list)
-                    q_names_list.append(name)
-                q_remap[i] = q_names_map[name]
-            new_q_ids.append(q_remap[b.q_name_ids])
-
-            t_remap = np.empty(len(b.t_names_dict), dtype=np.int32)
-            for i, raw_name in enumerate(b.t_names_dict.tolist()):
-                name = bytes(raw_name)
-                if name not in t_names_map:
-                    t_names_map[name] = len(t_names_list)
-                    t_names_list.append(name)
-                t_remap[i] = t_names_map[name]
-            new_t_ids.append(t_remap[b.t_name_ids])
-
-        q_dict_arr = np.array(q_names_list, dtype=np.bytes_) if q_names_list else np.empty(0, dtype="S1")
-        q_dict_arr.flags.writeable = False
-        t_dict_arr = np.array(t_names_list, dtype=np.bytes_) if t_names_list else np.empty(0, dtype="S1")
-        t_dict_arr.flags.writeable = False
+        first_t_dict = batches_list[0].t_names_dict
+        if all(b.t_names_dict is first_t_dict for b in batches_list[1:]):
+            t_dict_arr = first_t_dict
+            t_name_ids_arr = np.concatenate([b.t_name_ids for b in batches_list])
+        else:
+            t_names_map: dict[bytes, int] = {}
+            t_names_list: list[bytes] = []
+            new_t_ids: list[npt.NDArray[np.int32]] = []
+            for b in batches_list:
+                t_remap = np.empty(len(b.t_names_dict), dtype=np.int32)
+                for i, raw_name in enumerate(b.t_names_dict.tolist()):
+                    name = bytes(raw_name)
+                    if name not in t_names_map:
+                        t_names_map[name] = len(t_names_list)
+                        t_names_list.append(name)
+                    t_remap[i] = t_names_map[name]
+                new_t_ids.append(t_remap[b.t_name_ids])
+            t_dict_arr = np.array(t_names_list, dtype=np.bytes_) if t_names_list else np.empty(0, dtype="S1")
+            t_dict_arr.flags.writeable = False
+            t_name_ids_arr = np.concatenate(new_t_ids)
 
         return cls(
-            q_name_ids=np.concatenate(new_q_ids),
+            q_name_ids=q_name_ids_arr,
             q_names_dict=q_dict_arr,
             q_lengths=np.concatenate([b.q_lengths for b in batches_list]),
             q_starts=np.concatenate([b.q_starts for b in batches_list]),
             q_ends=np.concatenate([b.q_ends for b in batches_list]),
-            t_name_ids=np.concatenate(new_t_ids),
+            t_name_ids=t_name_ids_arr,
             t_names_dict=t_dict_arr,
             t_lengths=np.concatenate([b.t_lengths for b in batches_list]),
             t_starts=np.concatenate([b.t_starts for b in batches_list]),
@@ -729,43 +633,6 @@ class Alignments(RecordContainer[Alignment]):
             md=self.md[item] if self.md is not None else None,
         )
 
-    def best(self, by_query: bool = True) -> Alignments:
-        r"""Return an Alignments batch containing only the best alignment per query or target.
-
-        Selection ranks by alignment score, matches, and mapping quality.
-
-        Args:
-            by_query (bool): If True, selects the best alignment per query sequence;
-                if False, selects the best per target sequence. Defaults to True.
-
-        Returns:
-            Alignments: Filtered [`Alignments`][kaptive.core.alignment.Alignments] batch.
-        """
-        if (n := len(self)) == 0:
-            return self
-
-        name_ints = self.q_name_ids if by_query else self.t_name_ids
-
-        # np.lexsort sorts by the last key first.
-        # Primary: group by name
-        # Secondary: highest weighted score
-        # Tertiary: most matching bases (tie-breaker 1)
-        # Quaternary: highest MAPQ (tie-breaker 2)
-        order = np.lexsort((-self.qualities, -self.matches, -self.scores, name_ints))
-
-        # Extract the first occurrence of each name using a highly optimized O(N) boundary mask
-        name_sorted = name_ints[order]
-        first_occurrence_mask = np.empty(n, dtype=bool)
-        first_occurrence_mask[0] = True
-        first_occurrence_mask[1:] = name_sorted[1:] != name_sorted[:-1]
-
-        best_indices = order[first_occurrence_mask]
-
-        # Sort indices to maintain the original relative order from the batch
-        best_indices.sort()
-
-        return self[best_indices]
-
     def cull_overlaps(
         self,
         max_overlap_fraction: float = 0.1,
@@ -810,38 +677,6 @@ class Alignments(RecordContainer[Alignment]):
             secondary_group_by=group_by,
         )
         return self[kept_mask]
-
-    def swap_sides(self) -> Alignments:
-        r"""Return a new Alignments batch with query and target roles swapped.
-
-        Returns:
-            Alignments: Swapped [`Alignments`][kaptive.core.alignment.Alignments] batch.
-        """
-        return Alignments(
-            q_name_ids=self.t_name_ids,
-            q_names_dict=self.t_names_dict,
-            q_lengths=self.t_lengths,
-            q_starts=self.t_starts,
-            q_ends=self.t_ends,
-            t_name_ids=self.q_name_ids,
-            t_names_dict=self.q_names_dict,
-            t_lengths=self.q_lengths,
-            t_starts=self.q_starts,
-            t_ends=self.q_ends,
-            strands=self.strands,
-            lengths=self.lengths,
-            matches=self.matches,
-            mismatches=self.mismatches,
-            scores=self.scores,
-            qualities=self.qualities,
-            cigars=self.cigars.swap_sides(),
-            is_primary=self.is_primary,
-            is_supplementary=self.is_supplementary,
-            is_spliced=self.is_spliced,
-            divergence=self.divergence,
-            cs=self.cs,
-            md=self.md,
-        )
 
     @classmethod
     def empty(cls) -> Self:
@@ -895,8 +730,6 @@ class Alignments(RecordContainer[Alignment]):
             starts=starts,
             ends=ends,
             strands=self.strands,
-            # CRITICAL: Ensures we can map relational queries back to this alignment record!
-            original_indices=np.arange(len(self), dtype=np.int32),
         )
 
     def is_partial_left(self, edge_tolerance: int = 0) -> npt.NDArray[np.bool_]:
@@ -933,170 +766,3 @@ class Alignments(RecordContainer[Alignment]):
             npt.NDArray[np.bool_]: Boolean mask of partial alignments.
         """
         return self.is_partial_left(edge_tolerance) | self.is_partial_right(edge_tolerance)
-
-    @classmethod
-    def from_records(cls, records: Iterable[Alignment]) -> Alignments:
-        r"""Construct an Alignments batch from an iterable of Alignment record objects.
-
-        Args:
-            records (Iterable[Alignment]): Iterable of scalar [`Alignment`][kaptive.core.alignment.Alignment] objects.
-
-        Returns:
-            Alignments: Newly constructed [`Alignments`][kaptive.core.alignment.Alignments] batch.
-        """
-        records_list = list(records)
-        if not records_list:
-            return cls.empty()
-
-        q_names_map: dict[bytes, int] = {}
-        q_names_list: list[bytes] = []
-        qn_ids: list[int] = []
-
-        t_names_map: dict[bytes, int] = {}
-        t_names_list: list[bytes] = []
-        tn_ids: list[int] = []
-
-        for r in records_list:
-            q_name = bytes(r.q_name)
-            if q_name not in q_names_map:
-                q_names_map[q_name] = len(q_names_list)
-                q_names_list.append(q_name)
-            qn_ids.append(q_names_map[q_name])
-
-            t_name = bytes(r.t_name)
-            if t_name not in t_names_map:
-                t_names_map[t_name] = len(t_names_list)
-                t_names_list.append(t_name)
-            tn_ids.append(t_names_map[t_name])
-
-        q_dict_arr = np.array(q_names_list, dtype=np.bytes_)
-        q_dict_arr.flags.writeable = False
-        t_dict_arr = np.array(t_names_list, dtype=np.bytes_)
-        t_dict_arr.flags.writeable = False
-
-        return cls(
-            q_name_ids=np.array(qn_ids, dtype=np.int32),
-            q_names_dict=q_dict_arr,
-            q_lengths=np.array([r.q_length for r in records_list], dtype=np.int32),
-            q_starts=np.array([r.q_start for r in records_list], dtype=np.int32),
-            q_ends=np.array([r.q_end for r in records_list], dtype=np.int32),
-            t_name_ids=np.array(tn_ids, dtype=np.int32),
-            t_names_dict=t_dict_arr,
-            t_lengths=np.array([r.t_length for r in records_list], dtype=np.int32),
-            t_starts=np.array([r.t_start for r in records_list], dtype=np.int32),
-            t_ends=np.array([r.t_end for r in records_list], dtype=np.int32),
-            strands=np.array([r.strand for r in records_list], dtype=np.int8),
-            lengths=np.array([r.length for r in records_list], dtype=np.int32),
-            matches=np.array([r.match for r in records_list], dtype=np.int32),
-            mismatches=np.array([r.mismatch for r in records_list], dtype=np.int32),
-            scores=np.array([r.score for r in records_list], dtype=np.int32),
-            qualities=np.array([r.quality for r in records_list], dtype=np.uint8),
-            cigars=Cigars.from_lists([r.cigar for r in records_list]),
-            is_primary=np.array([r.is_primary for r in records_list], dtype=bool),
-            is_supplementary=np.array([r.is_supplementary for r in records_list], dtype=bool),
-            is_spliced=np.array([r.is_spliced for r in records_list], dtype=bool),
-            divergence=np.array([r.divergence for r in records_list], dtype=np.float64),
-            cs=(
-                np.array([r.cs or b"" for r in records_list], dtype=np.bytes_)
-                if any(r.cs is not None for r in records_list)
-                else None
-            ),
-            md=(
-                np.array([r.md or b"" for r in records_list], dtype=np.bytes_)
-                if any(r.md is not None for r in records_list)
-                else None
-            ),
-        )
-
-
-# Kernels --------------------------------------------------------------------------------------------------------------
-@njit(cache=True, nogil=True)
-def parse_cigar_string(cigar_bytes: bytes) -> npt.NDArray[np.uint32]:
-    r"""Fast Numba parser converting a CIGAR byte-string to a BAM-encoded uint32 array.
-
-    Args:
-        cigar_bytes (bytes): CIGAR string encoded as ASCII bytes (e.g. b"100M5D20M").
-
-    Returns:
-        npt.NDArray[np.uint32]: 1D array of BAM-encoded 32-bit CIGAR operations.
-    """
-    ops = 0
-    # Iterate over the byte values directly
-    for i in range(len(cigar_bytes)):
-        char = cigar_bytes[i]
-        # Check against ASCII values for valid CIGAR ops
-        if (
-            char == 77
-            or char == 73
-            or char == 68
-            or char == 78
-            or char == 83
-            or char == 72
-            or char == 80
-            or char == 61
-            or char == 88
-            or char == 66
-        ):
-            ops += 1
-
-    out = np.empty(ops, dtype=np.uint32)
-    idx = 0
-    current_len = 0
-
-    for i in range(len(cigar_bytes)):
-        char = cigar_bytes[i]
-        if 48 <= char <= 57:  # ASCII '0' to '9'
-            current_len = current_len * 10 + (char - 48)
-        else:
-            op = 0
-            if char == 77:  # 'M'
-                op = 0
-            elif char == 73:  # 'I'
-                op = 1
-            elif char == 68:  # 'D'
-                op = 2
-            elif char == 78:  # 'N'
-                op = 3
-            elif char == 83:  # 'S'
-                op = 4
-            elif char == 72:  # 'H'
-                op = 5
-            elif char == 80:  # 'P'
-                op = 6
-            elif char == 61:  # '='
-                op = 7
-            elif char == 88:  # 'X'
-                op = 8
-            elif char == 66:  # 'B'
-                op = 9
-            else:
-                continue
-
-            out[idx] = (np.uint32(current_len) << 4) | np.uint32(op)
-            idx += 1
-            current_len = 0
-
-    return out
-
-
-@njit(cache=True, nogil=True)
-def _swap_cigar_kernel(cigar_data: npt.NDArray[np.uint32]) -> npt.NDArray[np.uint32]:
-    r"""Swap Insertions (1) and Deletions (2) at the bit level in a CIGAR uint32 array.
-
-    Args:
-        cigar_data (npt.NDArray[np.uint32]): 1D array of BAM-encoded CIGAR operations.
-
-    Returns:
-        npt.NDArray[np.uint32]: New uint32 array with I and D operations swapped.
-    """
-    out = np.empty_like(cigar_data)
-    for i in range(len(cigar_data)):
-        val = cigar_data[i]
-        op = val & 0xF
-        if op == 1:
-            out[i] = (val & ~np.uint32(0xF)) | np.uint32(2)
-        elif op == 2:
-            out[i] = (val & ~np.uint32(0xF)) | np.uint32(1)
-        else:
-            out[i] = val
-    return out

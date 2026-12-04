@@ -10,10 +10,10 @@ categories:
 
 ## :lucide-microscope: Serotyping Overview
 
-The [`Serotyper`](../reference/serotyping/core.md#kaptive.serotyping.core.Serotyper) executes a four-phase, two-stage alignment pipeline to analyse a genome assembly and produce an immutable [`SerotypingResult`](../reference/serotyping/models.md#kaptive.serotyping.models.SerotypingResult):
+The [`Serotyper`](../reference/serotyping/core.md#kaptive.serotyping.core.Serotyper) executes a four-phase, two-stage alignment pipeline faithful to **Kaptive 3.0.0** to analyse a genome assembly and produce an immutable [`SerotypingResult`](../reference/serotyping/models.md#kaptive.serotyping.models.SerotypingResult):
 
-1. **Database-Calibrated Gene Mapping & Stage-1 Shortlisting**: Maps deduplicated reference gene sequences against assembly contigs using `rammappy` (`minimap2` C engine) and ranks candidate loci by length-normalized dynamic programming (DP) score and cubic completeness.
-2. **Adaptive Stage-2 Full-Length Locus Alignment & Reconstruction**: Aligns shortlisted full-length reference loci against the cached assembly index to resolve closely related or nested locus variants and reconstruct exact [`LocusPieces`](../reference/serotyping/models.md#kaptive.serotyping.models.LocusPieces) coordinates.
+1. **Fast Anchor-Chain Gene Mapping & Stage-1 Shortlisting**: Maps deduplicated reference gene sequences against the `(k=15, w=10)` assembly `rammappy` index (`do_cigar=False`) and ranks candidate loci by linear expected-gene completeness and co-linear chaining score.
+2. **Stage-2 Full-Length Locus Alignment & Targeted Gene DP**: Aligns the top `n_best` (`3`) full-length candidate loci with `do_cigar=True` (`ksw2` affine-gap DP) to select the winning locus by `argmax(AS)`, runs targeted `do_cigar=True` alignment on surviving candidate genes, and expands [`LocusPieces`](../reference/serotyping/models.md#kaptive.serotyping.models.LocusPieces) boundaries.
 3. **Operon-Safe Gene Culling & Protein Evaluation**: Priority-culls overlapping gene alignments while preserving natural operon overlaps, translates coding intervals (`to_stop=True`), and classifies each hit into a [`GeneState`](../reference/serotyping/models.md#kaptive.serotyping.models.GeneState).
 4. **Phenotype & Confidence Evaluation**: Evaluates vectorized Boolean phenotype rules and determines overall locus typeability and [`SerotypingProblem`](../reference/serotyping/models.md#kaptive.serotyping.models.SerotypingProblem) flags.
 
@@ -21,65 +21,53 @@ The [`Serotyper`](../reference/serotyping/core.md#kaptive.serotyping.core.Seroty
 
 ## :lucide-calculator: Locus Scoring & Reconstruction Algorithm
 
-### 1. Database-Calibrated Seeding & Gene Mapping
+### 1. Phase-1 Anchor-Chain Gene Mapping (`do_cigar=False`)
 
-Before mapping, [`Database.optimal_seeding_params`](../reference/db/core.md#kaptive.db.core.Database.optimal_seeding_params) derives minimizer seeding and 3-anchor chaining parameters $(k, w, \text{min\_cnt}=3, \text{min\_chain\_score}=3k - 5)$ over $(k, w) \in \{15, 14\} \times \{10, \dots, 6\}$ directly from the database's 1st-percentile expected gene length ($L_{p01}$) and amino acid identity threshold ($\theta_{\text{aa}}$). Accounting for synonymous 3rd-codon divergence ($\theta_{\text{nt}} = \max(0.75,\; 1 - 1.25(1 - \theta_{\text{aa}}))$), Kaptive selects the lowest-cost $(k, w)$ pair satisfying expected conserved minimizer count:
+Byte-identical gene alleles shared across multiple reference loci are deduplicated in [`Database`](../reference/db/core.md#kaptive.db.core.Database), mapped in a single fast anchor-chaining pass (`do_cigar=False`, `minimap2` defaults `k=15, w=10, min_cnt=3, min_chain_score=40` unless a custom `preset` is supplied) against the cached `rammappy.Index` on [`GenomeAssembly`](../reference/core/genome.md#kaptive.core.genome.GenomeAssembly), and expanded zero-copy back to global database gene indices.
 
-$$\mu(k, w) = \max(0,\; L_{p01} - k + 1) \cdot \frac{2}{w + 1} \cdot \theta_{\text{nt}}^k \ge 4.5$$
+For each candidate gene chain, Kaptive records:
 
-Byte-identical gene alleles shared across multiple reference loci are deduplicated once when constructing the [`Serotyper`](../reference/serotyping/core.md#kaptive.serotyping.core.Serotyper), mapped in a single batch against the `(k, w)`-cached `rammappy.Index` on [`GenomeAssembly`](../reference/core/genome.md#kaptive.core.genome.GenomeAssembly), and expanded zero-copy back to global database gene indices.
+* **Chaining Score ($S_{\text{chain}}$):** Co-linear 15-mer minimizer anchor chaining score (`s1`).
+* **Gene Alignment Block Coverage ($Cov_{\text{gene}}$):** Alignment block length (`blen`) divided by the reference gene length $L_g$:
 
-For each alignment, Kaptive records:
+$$Cov_{\text{gene}} = \frac{\text{blen}}{L_g}$$
 
-* **Alignment Score ($S_{\text{DP}}$):** The affine-gap Smith–Waterman/Gotoh dynamic programming score (`AS`).
-* **Gene Coverage ($Cov_{\text{gene}}$):** The aligned query span divided by the reference gene length $L_g$.
+### 2. Stage-1 Locus Scoring & Shortlisting
 
-$$Cov_{\text{gene}} = \frac{q_{\text{end}} - q_{\text{start}}}{L_g}$$
+Matching Kaptive 3.0.0 (`score_metric=AS/s1`, `weight_metric=Prop genes`, `min_cov=50%`), Kaptive evaluates all non-extra loci in Stage 1:
 
-### 2. Stage-1 Gene Selection & Adaptive Shortlisting
+1. **Coverage Filter:** Gene chains with $Cov_{\text{gene}} < 0.50$ (`min_gene_coverage`) are excluded from Stage-1 locus scoring.
+2. **Primary Hit Selection:** Remaining hits for each reference gene are ranked by `mlen` / $S_{\text{chain}}$, and the single best hit per gene is selected.
+3. **Linear Completeness Weighting:** For each non-extra locus, Kaptive sums $S_{\text{chain}}$ across matched *expected* genes and weights linearly by the proportion of expected genes found:
 
-To evaluate all loci rapidly in Stage 1, Kaptive identifies the primary hit for each reference gene:
+$$S_{\text{locus}} = \sum_{g \in \text{expected}} \max(0,\; S_{\text{chain}}(g)), \qquad C_1 = \frac{\text{Count}_{\text{matched}}}{\text{Count}_{\text{expected}}}, \qquad \text{Score}_{\text{stage1}} = S_{\text{locus}} \times C_1$$
 
-1. **Coverage Filter:** Alignments with $Cov_{\text{gene}} < 0.20$ (`min_gene_coverage`) are excluded from candidate scoring.
-2. **Primary Hit Selection:** Remaining alignments for each gene are ranked by **$S_{\text{DP}}$** (tie-broken by **$Cov_{\text{gene}}$**), and the top hit is selected.
-3. **Length-Normalized Core Score & Completeness Penalty:** For each non-extra locus, Kaptive sums the length-normalized DP score across matched *expected* genes and weights by the cube of expected-gene completeness $C_1$:
-
-$$S_{\text{core}} = \sum_{g \in \text{expected}} \frac{\max(0,\; S_{\text{DP}}(g))}{L_g}, \qquad C_1 = \frac{\text{Count}_{\text{matched}}}{\text{Count}_{\text{expected}}}, \qquad \text{Score}_{\text{stage1}} = S_{\text{core}} \times C_1^3$$
-
-!!! tip
-    Normalizing $S_{\text{DP}}(g)$ by $L_g$ places long conserved genes (e.g. `wzc`) and short serotype-defining genes (e.g. `wzb`, `gtr`) on an equal per-gene scale while still penalizing divergent homologs, and multiplying by $C_1^3$ strongly penalizes incomplete matches.
-
-All non-extra loci within **$\ge 80\%$ of the maximum $\text{Score}_{\text{stage1}}$** (sorted descending and capped at `8` candidates) are shortlisted for Stage-2 full-length locus alignment.
+If $\max(\text{Score}_{\text{stage1}}) \le 0$, Kaptive reports that no gene alignments were sufficient for typing and returns `None`. Otherwise, the top `n_best` (`3` by default) non-extra loci are shortlisted for Stage-2 full-length alignment.
 
 ### 3. Stage-2 Full-Length Locus Alignment & `LocusPieces` Reconstruction
 
-Shortlisted full-length reference locus sequences are aligned (`do_cigar=True`) against the **same cached `rammappy.Index`** on the target assembly. For each candidate locus:
+Shortlisted full-length reference locus sequences are aligned with full base-level affine-gap dynamic programming (`do_cigar=True`) against the **same cached `rammappy.Index`**. For each candidate locus:
 
-1. **Overlap Culling:** Full-locus alignments are greedily culled at `10%` maximum overlap in both target contig coordinates and query locus coordinates, preventing multi-copy insertion sequences (IS) or duplicated flanks from double-counting DP score.
-2. **Co-Linear Contig Merging:** Alignments on the same contig and strand within `db.max_locus_length` are merged into contiguous candidate pieces (bridging intra-locus IS insertions or novel central gene blocks on intact contigs).
-3. **Expected-Gene Anchoring:** Merged pieces must physically overlap at least one primary expected gene hit of that candidate locus, preventing unlinked off-locus paralog fragments on separate contigs from inflating the score or creating spurious `?` fragmentation flags.
+1. **Overlap Culling:** Full-locus alignments are greedily culled at `10%` maximum overlap in both target contig coordinates and query locus coordinates, preventing multi-copy insertion sequences (IS) from double-counting DP score.
+2. **Co-Linear Contig Merging:** Alignments on the same contig and strand within `db.max_locus_length` are merged into contiguous candidate pieces.
+3. **Expected-Gene Anchoring:** Merged pieces must physically overlap at least one expected gene hit of that candidate locus.
 
-The candidate maximizing the sum of $S_{\text{DP}}$ across its retained pieces is selected as the **Best match locus** (`best_locus_score`), and its pieces (ordered $5' \to 3'$ along the reference locus) define the reconstructed [`LocusPieces`](../reference/serotyping/models.md#kaptive.serotyping.models.LocusPieces). If extreme sequence divergence yields zero full-locus alignments, Kaptive falls back to clustering primary expected gene intervals within `db.max_locus_length`.
+The candidate maximizing the sum of Smith–Waterman/Gotoh alignment scores (`AS`) across its retained pieces is selected as the **Best match locus** (`best_locus_score`), and its pieces (ordered $5' \to 3'$ along the reference locus) define the initial [`LocusPieces`](../reference/serotyping/models.md#kaptive.serotyping.models.LocusPieces).
 
-### 4. Operon-Safe Gene Overlap Culling
+### 4. Phase-2 Targeted Gene Alignment, Outward Piece Expansion & Coverage
 
-Once the winning locus and [`LocusPieces`](../reference/serotyping/models.md#kaptive.serotyping.models.LocusPieces) boundaries are established, Kaptive resolves the final set of [`GeneHits`](../reference/serotyping/models.md#kaptive.serotyping.models.GeneHits):
+Once the winning locus is selected, Kaptive runs `do_cigar=True` base-level alignment strictly on the surviving candidate gene subset (all expected genes of the winning locus, matched extra genes, and non-overlapping other-locus genes):
 
-1. Internal micro-alignments with $Cov_{\text{gene}} < 0.20$ that do not collide with a contig edge (`~is_partial`) are discarded, while contig-edge partial fragments of any length are retained.
-2. Duplicate alignments of the *same* expected gene are culled at `10%` target overlap, whereas distinct expected genes of the winning locus are culled at `50%` overlap—preserving natural `10%–48%` adjacent coding overlaps common in bacterial polysaccharide operons.
-3. Unexpected (other-locus) and extra gene alignments are culled at `10%` overlap internally and against all retained expected gene hits.
+1. Duplicate alignments of the *same* expected gene are culled at `10%` target overlap, whereas distinct expected genes of the winning locus are culled at `50%` overlap—preserving natural adjacent coding overlaps in bacterial polysaccharide operons.
+2. Each matched extra gene retains its single best alignment (`mlen`), and unexpected/extra gene alignments are culled at `10%` overlap internally and against all retained expected gene hits.
+3. **Outward Boundary Expansion:** Each [`LocusPieces`](../reference/serotyping/models.md#kaptive.serotyping.models.LocusPieces) interval `[start, end]` expands outward to encompass the full coordinates of any overlapping expected or unexpected in-locus gene hit (`range_overlap > 0`).
+4. **Expected-Gene Coding Coverage & Completeness:** Overall locus `Coverage` (`percent_coverage`) is computed as the aligned base-pair sum of expected genes inside the locus divided by the reference expected-gene base-pair sum (preventing intra-locus IS insertions from inflating coverage), and completeness is the fraction of expected genes found inside the locus:
 
-Final locus completeness is then computed strictly from expected genes overlapping the reconstructed [`LocusPieces`](../reference/serotyping/models.md#kaptive.serotyping.models.LocusPieces):
-
-$$C = \frac{\text{Count}_{\text{found\_inside}}}{\text{Count}_{\text{expected}}}$$
+$$\text{Coverage} = \min\!\left(100\%,\; \frac{\sum_{g \in \text{expected\_in}} (t_{\text{end}}(g) - t_{\text{start}}(g))}{\sum_{g \in \text{ref\_expected}} L_g} \times 100\%\right), \qquad C = \frac{\text{Count}_{\text{found\_inside}}}{\text{Count}_{\text{expected}}}$$
 
 ---
 
-## :lucide-flask-conical: Phenotype Evaluation Logic
-
-While predicting the "best match locus" relies on quantitative alignment and completeness metrics, predicting the expressed surface antigen phenotype uses qualitative biological rules in the **Phenotype Evaluation Phase**.
-
-Two isolates may share the same locus backbone (e.g., `KL1`), while specific gene truncations, frameshifts, or mobile-element-encoded transferases modify or abolish expression. Kaptive evaluates these rules using a vectorized Boolean rule engine.
+## :lucide-flask-conical: Phenotype & Confidence Evaluation
 
 ### 1. Determining Gene States
 
@@ -87,8 +75,8 @@ Each retained gene hit is extracted from its assembly contig, translated in the 
 
 * **NORMAL**: Intact protein coverage ($\ge 90\%$) with amino acid identity at or above the database `id_threshold`.
 * **PARTIAL**: Alignment projects across a contig boundary (within `partial_edge_tolerance`); treated as potentially functional rather than truncated.
-* **TRUNCATED**: Non-partial hit whose translated length before the first stop codon covers $< 90\%$ of the reference protein length, indicating a premature stop codon, frameshift, or internal deletion.
-* **NOVEL**: Non-truncated hit whose amino acid identity falls below `id_threshold`. Outside-locus hits below `id_threshold` are discarded as spurious homologies.
+* **TRUNCATED**: Non-partial hit whose translated length before the first stop codon covers $< 90\%$ of the reference protein length (`!`).
+* **NOVEL**: Non-truncated hit whose amino acid identity falls below `id_threshold`. Outside-locus hits below `id_threshold` are discarded as spurious homologies; expected genes inside the locus in `NOVEL` state set the `*` (`NOVEL_GENES`) problem flag (and mark the call `Untypeable` unless `--below-threshold` is enabled).
 
 ### 2. Defining "Active" Gene Clusters
 

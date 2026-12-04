@@ -14,12 +14,12 @@ Classes:
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Self
 
 import numpy as np
 import numpy.typing as npt
 
-from kaptive.core.collections import BatchedContainer, BatchIndex
+from kaptive.core.collections import BatchedContainer, BatchIndex, freeze_bytes_array, offsets_from_lengths
 from kaptive.core.interval import Intervals
 from kaptive.core.kmers import RandstrobeIndex
 from kaptive.core.pairwise import PairwiseAligner, PairwiseAlignments
@@ -172,11 +172,7 @@ class LocusComparisons:
     def __post_init__(self) -> None:
         r"""Lock all metadata and index NumPy arrays to read-only."""
         for attr in ("locus_names", "gene_names", "gene_descriptions"):
-            arr = getattr(self, attr)
-            if arr.dtype.itemsize == 0:
-                arr = arr.astype("S1")
-                object.__setattr__(self, attr, arr)
-            arr.flags.writeable = False
+            object.__setattr__(self, attr, freeze_bytes_array(getattr(self, attr)))
         self.locus_lengths.flags.writeable = False
         self.locus_offsets.flags.writeable = False
         self.gene_states.flags.writeable = False
@@ -212,34 +208,25 @@ class LocusData:
             object.__setattr__(self, "name", bytes(self.name))
 
 
+@dataclass(frozen=True, slots=True, eq=False)
 class LocusComparator:
     r"""Vectorised engine for multi-locus all-vs-all forward protein comparison.
 
     Uses strobemer indexing ([`RandstrobeIndex`][kaptive.core.kmers.RandstrobeIndex]) to quickly identify
     candidate homology hits between loci, and aligns candidates using
     [`PairwiseAligner`][kaptive.core.pairwise.PairwiseAligner].
+
+    Attributes:
+        k (int): Strobemer seed length. Defaults to 10.
+        s (int): Strobemer sampling stride. Defaults to 5.
+        min_score (int): Minimum seed hit score threshold. Defaults to 1.
+        aligner (PairwiseAligner): Stateless protein pairwise aligner instance.
     """
 
-    def __init__(
-        self,
-        k: int = 10,
-        s: int = 5,
-        min_score: int = 1,
-        aligner_kwargs: dict[str, Any] | None = None,
-    ) -> None:
-        r"""Initialise the multi-locus comparator engine.
-
-        Args:
-            k (int): Strobemer seed length. Defaults to 10.
-            s (int): Strobemer sampling stride. Defaults to 5.
-            min_score (int): Minimum seed hit score threshold. Defaults to 1.
-            aligner_kwargs (dict | None): Optional arguments passed to
-                [`PairwiseAligner`][kaptive.core.pairwise.PairwiseAligner].
-        """
-        self.k = k
-        self.s = s
-        self.min_score = min_score
-        self.aligner = PairwiseAligner(**(aligner_kwargs or {}))
+    k: int = 10
+    s: int = 5
+    min_score: int = 1
+    aligner: PairwiseAligner = PairwiseAligner()
 
     def __call__(self, inputs: Sequence[LocusData]) -> LocusComparisons:
         r"""Perform multi-locus pairwise comparisons across all input loci.
@@ -276,18 +263,7 @@ class LocusComparator:
                 )
 
             if inp.gene_descriptions is not None:
-                raw_desc = inp.gene_descriptions
-                if isinstance(raw_desc, np.ndarray) and raw_desc.dtype.kind in ("S", "a"):
-                    d_arr = raw_desc if raw_desc.dtype.itemsize > 0 else raw_desc.astype("S1")
-                else:
-                    raw_seq = raw_desc.tolist() if isinstance(raw_desc, np.ndarray) else raw_desc
-                    encoded_list = [
-                        x.encode("utf-8") if isinstance(x, str) else bytes(x) if x is not None else b"" for x in raw_seq
-                    ]
-                    d_arr = np.array(encoded_list, dtype=np.bytes_) if encoded_list else np.empty(0, dtype="S1")
-                if d_arr.dtype.itemsize == 0:
-                    d_arr = d_arr.astype("S1")
-
+                d_arr = freeze_bytes_array(inp.gene_descriptions)
                 if len(d_arr) != n_genes:
                     raise ValueError(
                         f"Locus '{inp.name.decode('utf-8')}': gene_descriptions length ({len(d_arr)}) "
@@ -321,42 +297,18 @@ class LocusComparator:
         norm_backbones = []
         for i, bb in enumerate(backbones):
             if locus_pieces is not None and i < len(locus_pieces) and (lp := locus_pieces[i]) is not None:
-                # Determine piece indices for each gene
-                p_idx = np.zeros(len(bb), dtype=np.int32)
-                for p in range(len(lp)):
-                    mask = (bb.starts >= lp.starts[p]) & (bb.ends <= lp.ends[p])
-                    if gene_ctg_indices is not None and (ctg_idx := gene_ctg_indices[i]) is not None:
-                        mask &= ctg_idx == lp.ctg_indices[p]
-                    p_idx[mask] = p
-                # Assume piece_order is linear 0..N-1 as Serotyper.__call__ builds them in expected order
-                p_order = np.arange(len(lp), dtype=np.int32)
-                bb_norm = bb.arrange(p_idx, p_order, lp.starts, lp.ends, lp.strands)
-                norm_backbones.append(bb_norm)
+                ctg_idx = gene_ctg_indices[i] if gene_ctg_indices is not None else None
+                norm_backbones.append(lp.arrange_intervals(bb, ctg_indices=ctg_idx)[0])
+            elif len(bb) > 0:
+                norm_backbones.append(bb.shift(-int(np.min(bb.starts))))
             else:
-                if len(bb) > 0:
-                    bb_norm = bb.shift(-np.min(bb.starts))
-                else:
-                    bb_norm = bb
-                norm_backbones.append(bb_norm)
+                norm_backbones.append(bb)
 
-        # Construct global intervals
-        if norm_backbones:
-            global_intervals = Intervals(
-                starts=np.concatenate([b.starts for b in norm_backbones]),
-                ends=np.concatenate([b.ends for b in norm_backbones]),
-                strands=np.concatenate([b.strands for b in norm_backbones]),
-                original_indices=np.concatenate([b.original_indices for b in norm_backbones]),
-            )
-        else:
-            global_intervals = Intervals(
-                np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int8)
-            )
+        global_intervals = Intervals.concat(norm_backbones) if norm_backbones else Intervals.empty()
 
         # We also want to track global offsets for the proteins
         locus_lengths = np.array([len(seq_locus) for seq_locus in loci], dtype=np.int32)
-        locus_offsets = np.zeros(n_loci, dtype=np.int32)
-        if n_loci > 1:
-            np.cumsum(locus_lengths[:-1], out=locus_offsets[1:])
+        locus_offsets = offsets_from_lengths(locus_lengths)
 
         if n_loci <= 1:
             edges = LocusComparisonEdges.empty()

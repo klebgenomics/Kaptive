@@ -258,6 +258,105 @@ class PairwiseAligner:
     gap_extend: int = 1
     k: int = 20
 
+    def align_indexed(
+        self,
+        queries: Sequences,
+        targets: Sequences,
+        *,
+        query_indices: npt.NDArray[np.integer[Any]] | None = None,
+        target_indices: npt.NDArray[np.integer[Any]] | None = None,
+        seeds: Seeds | None = None,
+    ) -> PairwiseAlignments:
+        r"""Perform zero-copy pairwise alignment directly over indexed parent sequence buffers.
+
+        Args:
+            queries (Sequences): Source collection of query sequences.
+            targets (Sequences): Source collection of target sequences.
+            query_indices (npt.NDArray[np.integer] | None): Optional 1D query indices into `queries`.
+            target_indices (npt.NDArray[np.integer] | None): Optional 1D target indices into `targets`.
+            seeds (Seeds | None): Optional alignment seeds guiding diagonal alignment.
+
+        Returns:
+            PairwiseAlignments: Alignment scores, statistics, and coordinates for each sequence pair.
+
+        Raises:
+            ValueError: If query and target batch lengths do not match.
+        """
+        q_offsets = queries.offsets if query_indices is None else queries.offsets[query_indices]
+        q_lengths = queries.lengths if query_indices is None else queries.lengths[query_indices]
+        t_offsets = targets.offsets if target_indices is None else targets.offsets[target_indices]
+        t_lengths = targets.lengths if target_indices is None else targets.lengths[target_indices]
+
+        if len(q_offsets) != len(t_offsets):
+            raise ValueError("Query and target batches must have the same number of sequences.")
+
+        n = len(q_offsets)
+        if n == 0:
+            return PairwiseAlignments.empty()
+
+        out_scores = np.empty(n, dtype=np.int32)
+        out_matches = np.empty(n, dtype=np.int32)
+        out_mismatches = np.empty(n, dtype=np.int32)
+        out_gaps = np.empty(n, dtype=np.int32)
+        out_q_starts = np.empty(n, dtype=np.int32)
+        out_q_ends = np.empty(n, dtype=np.int32)
+        out_t_starts = np.empty(n, dtype=np.int32)
+        out_t_ends = np.empty(n, dtype=np.int32)
+
+        if seeds is not None:
+            _batched_banded_gotoh(
+                queries.seqs,
+                q_offsets,
+                q_lengths,
+                targets.seqs,
+                t_offsets,
+                t_lengths,
+                _blosum62_matrix(),
+                self.k,
+                self.gap_open,
+                self.gap_extend,
+                seeds.offsets,
+                out_scores,
+                out_matches,
+                out_mismatches,
+                out_gaps,
+                out_q_starts,
+                out_q_ends,
+                out_t_starts,
+                out_t_ends,
+            )
+        else:
+            _batched_unbanded_gotoh(
+                queries.seqs,
+                q_offsets,
+                q_lengths,
+                targets.seqs,
+                t_offsets,
+                t_lengths,
+                _blosum62_matrix(),
+                self.gap_open,
+                self.gap_extend,
+                out_scores,
+                out_matches,
+                out_mismatches,
+                out_gaps,
+                out_q_starts,
+                out_q_ends,
+                out_t_starts,
+                out_t_ends,
+            )
+
+        return PairwiseAlignments(
+            out_scores,
+            out_matches,
+            out_mismatches,
+            out_gaps,
+            out_q_starts,
+            out_q_ends,
+            out_t_starts,
+            out_t_ends,
+        )
+
     def __call__(self, queries: Sequences, targets: Sequences, seeds: Seeds | None = None) -> PairwiseAlignments:
         r"""Perform pairwise alignment of query and target sequences.
 
@@ -272,66 +371,10 @@ class PairwiseAligner:
         Raises:
             ValueError: If query and target batches have different numbers of sequences.
         """
-        if len(queries.offsets) != len(targets.offsets):
-            raise ValueError("Query and target batches must have the same number of sequences.")
-
-        n = len(queries.offsets)
-        if n == 0:
-            return PairwiseAlignments.empty()
-
-        # Handle the unified routing
-        if seeds is not None:
-            is_seeded = True
-            offsets_arr = seeds.offsets
-        else:
-            is_seeded = False
-            offsets_arr = np.zeros(n, dtype=np.int32)
-
-        out_scores = np.empty(n, dtype=np.int32)
-        out_matches = np.empty(n, dtype=np.int32)
-        out_mismatches = np.empty(n, dtype=np.int32)
-        out_gaps = np.empty(n, dtype=np.int32)
-        out_q_starts = np.empty(n, dtype=np.int32)
-        out_q_ends = np.empty(n, dtype=np.int32)
-        out_t_starts = np.empty(n, dtype=np.int32)
-        out_t_ends = np.empty(n, dtype=np.int32)
-
-        _batched_banded_gotoh(
-            queries.seqs,
-            queries.offsets,
-            queries.lengths,
-            targets.seqs,
-            targets.offsets,
-            targets.lengths,
-            _blosum62_matrix(),
-            self.k,
-            self.gap_open,
-            self.gap_extend,
-            is_seeded,
-            offsets_arr,
-            out_scores,
-            out_matches,
-            out_mismatches,
-            out_gaps,
-            out_q_starts,
-            out_q_ends,
-            out_t_starts,
-            out_t_ends,
-        )
-
-        return PairwiseAlignments(
-            out_scores,
-            out_matches,
-            out_mismatches,
-            out_gaps,
-            out_q_starts,
-            out_q_ends,
-            out_t_starts,
-            out_t_ends,
-        )
+        return self.align_indexed(queries, targets, seeds=seeds)
 
     def align_seeds(self, queries: Sequences, targets: Sequences, seeds: Seeds) -> PairwiseAlignments:
-        r"""Convenience method to extract and align specific sequence pairs mapped by seeds.
+        r"""Align specific sequence pairs mapped by seeds zero-copy without extracting sub-sequences.
 
         Args:
             queries (Sequences): Full collection of query sequences.
@@ -341,8 +384,13 @@ class PairwiseAligner:
         Returns:
             PairwiseAlignments: Alignment results parallel to the provided seeds.
         """
-        paired_queries, paired_targets = seeds.extract_sequences(queries, targets)
-        return self(paired_queries, paired_targets, seeds)
+        return self.align_indexed(
+            queries,
+            targets,
+            query_indices=seeds.query_indices,
+            target_indices=seeds.target_indices,
+            seeds=seeds,
+        )
 
 
 # Functions ------------------------------------------------------------------------------------------------------------
@@ -386,11 +434,16 @@ def _blosum62_matrix(fill_value: int = -128) -> npt.NDArray[np.int8]:
         ],
         dtype=np.int8,
     )
-    alphabet = list(b"ARNDCQEGHILKMFPSTWYVBJZX*")
+    alphabet_upper = list(b"ARNDCQEGHILKMFPSTWYVBJZX*")
+    alphabet_lower = list(b"arndcqeghilkmfpstwyvbjzx*")
     score_matrix = np.full((256, 256), fill_value, dtype=np.int8)
-    for a, i in enumerate(alphabet):
-        for b, j in enumerate(alphabet):
-            score_matrix[i, j] = blosum62[a, b]
+    for a, (iu, il) in enumerate(zip(alphabet_upper, alphabet_lower)):
+        for b, (ju, jl) in enumerate(zip(alphabet_upper, alphabet_lower)):
+            val = blosum62[a, b]
+            score_matrix[iu, ju] = val
+            score_matrix[iu, jl] = val
+            score_matrix[il, ju] = val
+            score_matrix[il, jl] = val
 
     # Lock the array to make it strictly read-only and safe to share across instances
     score_matrix.flags.writeable = False
@@ -398,6 +451,152 @@ def _blosum62_matrix(fill_value: int = -128) -> npt.NDArray[np.int8]:
 
 
 # Kernels --------------------------------------------------------------------------------------------------------------
+@njit(parallel=True, cache=True, nogil=True)
+def _batched_unbanded_gotoh(
+    q_data: npt.NDArray[np.uint8],
+    q_offsets: npt.NDArray[np.int32],
+    q_lengths: npt.NDArray[np.int32],
+    t_data: npt.NDArray[np.uint8],
+    t_offsets: npt.NDArray[np.int32],
+    t_lengths: npt.NDArray[np.int32],
+    matrix: npt.NDArray[np.int8],
+    gap_open: int,
+    gap_extend: int,
+    out_scores: npt.NDArray[np.int32],
+    out_matches: npt.NDArray[np.int32],
+    out_mismatches: npt.NDArray[np.int32],
+    out_gaps: npt.NDArray[np.int32],
+    out_q_starts: npt.NDArray[np.int32],
+    out_q_ends: npt.NDArray[np.int32],
+    out_t_starts: npt.NDArray[np.int32],
+    out_t_ends: npt.NDArray[np.int32],
+) -> None:
+    r"""Exact unbanded Smith-Waterman-Gotoh kernel using 1D rolling score rows and packed 1-byte traceback."""
+    for idx in prange(len(q_offsets)):
+        len1 = int(q_lengths[idx])
+        len2 = int(t_lengths[idx])
+        if len1 == 0 or len2 == 0:
+            out_scores[idx] = 0
+            out_matches[idx] = 0
+            out_mismatches[idx] = 0
+            out_gaps[idx] = 0
+            out_q_starts[idx] = 0
+            out_q_ends[idx] = 0
+            out_t_starts[idx] = 0
+            out_t_ends[idx] = 0
+            continue
+
+        seq1 = q_data[q_offsets[idx] : q_offsets[idx] + len1]
+        seq2 = t_data[t_offsets[idx] : t_offsets[idx] + len2]
+
+        cols = len2 + 1
+        M_prev = np.zeros(cols, dtype=np.int32)
+        M_curr = np.empty(cols, dtype=np.int32)
+        D_row = np.full(cols, _INF, dtype=np.int32)
+        tb = np.empty((len1, len2), dtype=np.uint8)
+
+        max_score = np.int32(0)
+        max_i = 0
+        max_j = 0
+
+        for i in range(1, len1 + 1):
+            M_curr[0] = 0
+            i_val = _INF
+            c1 = seq1[i - 1]
+            for j in range(1, cols):
+                d_open = M_prev[j] - gap_open - gap_extend
+                d_ext = D_row[j] - gap_extend
+                if d_open >= d_ext:
+                    d_val = d_open
+                    tbd = np.uint8(0)
+                else:
+                    d_val = d_ext
+                    tbd = np.uint8(4)
+                D_row[j] = d_val
+
+                i_open = M_curr[j - 1] - gap_open - gap_extend
+                i_ext = i_val - gap_extend
+                if i_open >= i_ext:
+                    i_val = i_open
+                    tbi = np.uint8(0)
+                else:
+                    i_val = i_ext
+                    tbi = np.uint8(8)
+
+                m_diag = M_prev[j - 1] + np.int32(matrix[c1, seq2[j - 1]])
+
+                best = m_diag
+                tbm = np.uint8(0)
+                if d_val > best:
+                    best = d_val
+                    tbm = np.uint8(1)
+                if i_val > best:
+                    best = i_val
+                    tbm = np.uint8(2)
+
+                if best <= 0:
+                    M_curr[j] = 0
+                    tbm = np.uint8(3)
+                else:
+                    M_curr[j] = best
+                    if best > max_score:
+                        max_score = best
+                        max_i = i
+                        max_j = j
+
+                tb[i - 1, j - 1] = tbm | tbd | tbi
+
+            M_prev, M_curr = M_curr, M_prev
+
+        i, j = max_i, max_j
+        end_i, end_j = i, j
+        matches = 0
+        mismatches = 0
+        gaps = 0
+        state = 0
+
+        while i > 0 and j > 0:
+            cell = tb[i - 1, j - 1]
+            if state == 0:
+                tbm = cell & 3
+                if tbm == 3:
+                    break
+                elif tbm == 0:
+                    cu = seq1[i - 1]
+                    tu = seq2[j - 1]
+                    if cu >= 97 and cu <= 122:
+                        cu -= 32
+                    if tu >= 97 and tu <= 122:
+                        tu -= 32
+                    if cu == tu:
+                        matches += 1
+                    else:
+                        mismatches += 1
+                    i -= 1
+                    j -= 1
+                else:
+                    state = int(tbm)
+            elif state == 1:
+                gaps += 1
+                i -= 1
+                if (cell & 4) == 0:
+                    state = 0
+            else:
+                gaps += 1
+                j -= 1
+                if (cell & 8) == 0:
+                    state = 0
+
+        out_scores[idx] = max_score
+        out_matches[idx] = matches
+        out_mismatches[idx] = mismatches
+        out_gaps[idx] = gaps
+        out_q_starts[idx] = i
+        out_q_ends[idx] = end_i
+        out_t_starts[idx] = j
+        out_t_ends[idx] = end_j
+
+
 @njit(parallel=True, cache=True, nogil=True)
 def _batched_banded_gotoh(
     q_data: npt.NDArray[np.uint8],
@@ -410,7 +609,6 @@ def _batched_banded_gotoh(
     k: int,
     gap_open: int,
     gap_extend: int,
-    is_seeded: bool,
     diagonal_offsets: npt.NDArray[np.int32],
     out_scores: npt.NDArray[np.int32],
     out_matches: npt.NDArray[np.int32],
@@ -421,30 +619,7 @@ def _batched_banded_gotoh(
     out_t_starts: npt.NDArray[np.int32],
     out_t_ends: npt.NDArray[np.int32],
 ) -> None:
-    r"""Numba parallel kernel for batched banded Smith-Waterman-Gotoh pairwise alignment.
-
-    Args:
-        q_data (npt.NDArray[np.uint8]): Concatenated query sequence bytes.
-        q_offsets (npt.NDArray[np.int32]): Query sequence start offsets.
-        q_lengths (npt.NDArray[np.int32]): Query sequence lengths.
-        t_data (npt.NDArray[np.uint8]): Concatenated target sequence bytes.
-        t_offsets (npt.NDArray[np.int32]): Target sequence start offsets.
-        t_lengths (npt.NDArray[np.int32]): Target sequence lengths.
-        matrix (npt.NDArray[np.int8]): 256x256 BLOSUM62 substitution score matrix.
-        k (int): Alignment bandwidth parameter.
-        gap_open (int): Gap opening penalty.
-        gap_extend (int): Gap extension penalty.
-        is_seeded (bool): Whether alignment is guided by diagonal seed offsets.
-        diagonal_offsets (npt.NDArray[np.int32]): Diagonal offsets per sequence pair when seeded.
-        out_scores (npt.NDArray[np.int32]): Output array for alignment scores.
-        out_matches (npt.NDArray[np.int32]): Output array for match counts.
-        out_mismatches (npt.NDArray[np.int32]): Output array for mismatch counts.
-        out_gaps (npt.NDArray[np.int32]): Output array for gap counts.
-        out_q_starts (npt.NDArray[np.int32]): Output array for query start coordinates.
-        out_q_ends (npt.NDArray[np.int32]): Output array for query end coordinates.
-        out_t_starts (npt.NDArray[np.int32]): Output array for target start coordinates.
-        out_t_ends (npt.NDArray[np.int32]): Output array for target end coordinates.
-    """
+    r"""Numba parallel kernel for seeded banded Smith-Waterman-Gotoh pairwise alignment."""
     for idx in prange(len(q_offsets)):
         seq1 = q_data[q_offsets[idx] : q_offsets[idx] + q_lengths[idx]]
         seq2 = t_data[t_offsets[idx] : t_offsets[idx] + t_lengths[idx]]
@@ -452,12 +627,8 @@ def _batched_banded_gotoh(
         len1, len2 = len(seq1), len(seq2)
         rows, cols = len1 + 1, len2 + 1
 
-        if is_seeded:  # Bandwidth is just the expected indels; offset shifts the center
-            k_local = k
-            offset = diagonal_offsets[idx]
-        else:  # Classic Gotoh: band must absorb the sequence length difference; centered on 0
-            k_local = max(k, abs(len1 - len2) + 1)
-            offset = 0
+        k_local = k
+        offset = diagonal_offsets[idx]
 
         # Allocate dynamic programming matrices as (rows, band_width) to save huge amounts of memory
         band_width = 2 * k_local + 3

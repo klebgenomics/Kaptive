@@ -20,6 +20,7 @@ Classes:
 """
 
 import argparse
+from typing import ClassVar
 
 from kaptive.cli import Colors, Command
 
@@ -103,10 +104,7 @@ class Available(Command):
         """
         from kaptive.db import DatabaseManager
 
-        if known := DatabaseManager.known():
-            print("\n".join(known))
-        else:
-            self.cli.msg("❌ No available databases found")
+        print("\n".join(DatabaseManager.known()))
 
 
 class Install(Command):
@@ -226,7 +224,7 @@ class Add(Command):
         opts = self.parser.add_argument_group("📥 Inputs")
         opts.add_argument("database", help="Name for the new database")
 
-        opts = self.parser.add_argument_group(Colors.wrap("🌐 GitHub Details", Colors.BOLD))
+        opts = self.parser.add_argument_group("🌐 GitHub Details")
         opts.add_argument("owner", help="GitHub repository owner")
         opts.add_argument("repo_name", help="GitHub repository name")
         opts.add_argument(
@@ -349,70 +347,52 @@ class Extract(Command):
         return parser
 
 
-class Loci(Command):
+class _ExtractSeqsCommand(Command):
+    r"""Shared FASTA extraction base class for `kaptive db extract` subcommands."""
+
+    seq_attr: ClassVar[str] = ""
+    seq_label: ClassVar[str] = ""
+    plural_label: ClassVar[str] = ""
+
+    def __call__(self, args: argparse.Namespace) -> None:
+        r"""Extracts FASTA sequences from `args.database` to `args.out`.
+
+        Args:
+            args (argparse.Namespace): Parsed CLI arguments containing `database`, `out`,
+                and `use_indices`.
+
+        See Also:
+            [`Database.load`][kaptive.db.core.Database.load]
+        """
+        self.cli.msg(f"💽 Loading database {args.database}...")
+        from kaptive.db import DatabaseManager
+
+        db = DatabaseManager.get(args.database)
+        out_handle = self.cli.open_file(args.out, "wb")
+        self.cli.msg(f"📤 Extracting {self.plural_label}...")
+        out_handle.write(getattr(db, self.seq_attr).to_fasta(args.use_indices))
+        self.cli.msg(f"✅ Written {self.seq_label} sequences to {args.out}.")
+
+
+class Loci(_ExtractSeqsCommand):
     r"""🧬 Extract locus nucleotide sequences in FASTA format."""
 
-    def __call__(self, args: argparse.Namespace) -> None:
-        r"""Extracts locus FASTA sequences to specified output file or stdout.
-
-        Args:
-            args (argparse.Namespace): Parsed CLI arguments containing `database`, `out`,
-                and `use_indices`.
-
-        See Also:
-            [`Database.load`][kaptive.db.core.Database.load]
-        """
-        self.cli.msg(f"💽 Loading database {args.database}...")
-        from kaptive.db import DatabaseManager
-
-        db = DatabaseManager.get(args.database)
-        out_handle = self.cli.open_file(args.out, "wb")
-        self.cli.msg("📤 Extracting loci...")
-        out_handle.write(db.loci.to_fasta(args.use_indices))
-        self.cli.msg(f"✅ Written locus sequences to {args.out}.")
+    seq_attr: ClassVar[str] = "loci"
+    seq_label: ClassVar[str] = "locus"
+    plural_label: ClassVar[str] = "loci"
 
 
-class Genes(Command):
+class Genes(_ExtractSeqsCommand):
     r"""🧩 Extract gene coding sequences in FASTA format."""
 
-    def __call__(self, args: argparse.Namespace) -> None:
-        r"""Extracts gene nucleotide FASTA sequences to output stream.
-
-        Args:
-            args (argparse.Namespace): Parsed CLI arguments containing `database`, `out`,
-                and `use_indices`.
-
-        See Also:
-            [`Database.load`][kaptive.db.core.Database.load]
-        """
-        self.cli.msg(f"💽 Loading database {args.database}...")
-        from kaptive.db import DatabaseManager
-
-        db = DatabaseManager.get(args.database)
-        out_handle = self.cli.open_file(args.out, "wb")
-        self.cli.msg("📤 Extracting genes...")
-        out_handle.write(db.genes.to_fasta(args.use_indices))
-        self.cli.msg(f"✅ Written gene sequences to {args.out}.")
+    seq_attr: ClassVar[str] = "genes"
+    seq_label: ClassVar[str] = "gene"
+    plural_label: ClassVar[str] = "genes"
 
 
-class Proteins(Command):
+class Proteins(_ExtractSeqsCommand):
     r"""🧶 Extract translated protein sequences in FASTA format."""
 
-    def __call__(self, args: argparse.Namespace) -> None:
-        r"""Extracts translated protein FASTA sequences to output stream.
-
-        Args:
-            args (argparse.Namespace): Parsed CLI arguments containing `database`, `out`,
-                and `use_indices`.
-
-        See Also:
-            [`Database.load`][kaptive.db.core.Database.load]
-        """
-        self.cli.msg(f"💽 Loading database {args.database}...")
-        from kaptive.db import DatabaseManager
-
-        db = DatabaseManager.get(args.database)
-        out_handle = self.cli.open_file(args.out, "wb")
-        self.cli.msg("📤 Extracting proteins...")
-        out_handle.write(db.translations.to_fasta(args.use_indices))
-        self.cli.msg(f"✅ Written protein sequences to {args.out}.")
+    seq_attr: ClassVar[str] = "translations"
+    seq_label: ClassVar[str] = "protein"
+    plural_label: ClassVar[str] = "proteins"

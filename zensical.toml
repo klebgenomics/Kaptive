@@ -31,7 +31,9 @@ nav = [
     
     { "API Reference" = [
         "reference/index.md",
+        "reference/cli.md",
         "reference/compare.md",
+        "reference/plotting.md",
         { core = [
             "reference/core/index.md",
             "reference/core/alignment.md",
@@ -122,13 +124,6 @@ social = [
     { icon = "lucide/globe", link = "https://kaptive-web.erc.monash.edu/" },
 ]
 generator = false
-alternate = [
-    { name = "English", link = "/Kaptive/", lang = "en" },
-    { name = "Español", link = "/Kaptive/es/", lang = "es" },
-    { name = "Français", link = "/Kaptive/fr/", lang = "fr" },
-    { name = "中文", link = "/Kaptive/zh/", lang = "zh" },
-    { name = "日本語", link = "/Kaptive/ja/", lang = "ja" },
-]
 
 [project.markdown_extensions]
 admonition = {}

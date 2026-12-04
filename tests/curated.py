@@ -1,4 +1,4 @@
-r"""Class-first decentralized `test.tsv` & `[lolo_allowlist]` loader and NCBI Datasets v2 FASTA cache."""
+r"""Class-first decentralized `test.tsv` (`KaptiveRow`) & `[lolo_allowlist]` loader and NCBI FASTA cache."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import csv
 import gzip
 import hashlib
 import io
+import json
 import os
 import re
 import tomllib
@@ -14,77 +15,38 @@ import urllib.parse
 import urllib.request
 import zipfile
 from collections.abc import Iterable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from pathlib import Path
 from typing import Any, ClassVar, final
 
 from kaptive.core.genome import GenomeAssembly
 from kaptive.db.manager import DatabaseManager
-from kaptive.serotyping.models import SerotypingProblem, SerotypingResult
+from kaptive.serotyping.io import KaptiveRow
+from kaptive.serotyping.models import SerotypingResult
 
 
 @dataclass(frozen=True, slots=True)
 class SerotypeExpectation:
-    r"""Immutable declarative expectation parsed from a single `test.tsv` row."""
-
-    _SYMBOL_MAP: ClassVar[tuple[tuple[str, SerotypingProblem], ...]] = (
-        ("?", SerotypingProblem.FRAGMENTED),
-        ("+", SerotypingProblem.UNEXPECTED_GENES),
-        ("-", SerotypingProblem.MISSING_GENES),
-        ("*", SerotypingProblem.NOVEL_GENES),
-        ("!", SerotypingProblem.TRUNCATED_GENES),
-    )
+    r"""Immutable curated `test.tsv` expectation wrapping a 22-column `KaptiveRow`."""
 
     source: str
     base_dir: Path | None
     remote_base_url: str | None
-    genome: str
     database: str
-    locus: str
-    phenotype: str
-    typeable: bool
-    problems: SerotypingProblem | None = None
-    missing_genes: tuple[str, ...] | None = None
-    min_coverage: float | None = None
-    min_identity: float | None = None
+    expected: KaptiveRow
     sha256: str | None = None
     notes: str = ""
 
     @property
+    def assembly(self) -> str:
+        r"""Decoded `Assembly` identifier from `self.expected`."""
+        return self.expected.Assembly.decode("utf-8")
+
+    @property
     def test_id(self) -> str:
         r"""Concise pytest node ID for parameterized test reporting."""
-        return f"{self.database}-{self.genome}-{self.locus}"
-
-    @classmethod
-    def parse_bool(cls, raw: str) -> bool:
-        r"""Parse boolean string tokens from `test.tsv`."""
-        norm = raw.strip().lower()
-        if norm in ("true", "t", "1", "yes", "y", "typeable"):
-            return True
-        if norm in ("false", "f", "0", "no", "n", "untypeable"):
-            return False
-        raise ValueError(f"Invalid boolean token in test.tsv: {raw!r}")
-
-    @classmethod
-    def parse_problems(cls, raw: str) -> SerotypingProblem | None:
-        r"""Parse Kaptive problem symbols (`?-*+!`) or `|`-delimited flag names."""
-        s = raw.strip()
-        if not s:
-            return None
-        if s.lower() in ("none", "0", "ok"):
-            return SerotypingProblem.NONE
-        sym_lookup = dict(cls._SYMBOL_MAP)
-        if all(ch in sym_lookup for ch in s):
-            flags = SerotypingProblem.NONE
-            for ch in s:
-                flags |= sym_lookup[ch]
-            return flags
-        flags = SerotypingProblem.NONE
-        for part in s.split("|"):
-            name = part.strip().upper()
-            if name and name != "NONE":
-                flags |= SerotypingProblem[name]
-        return flags
+        locus = self.expected.Best_match_locus.decode("utf-8") or "None"
+        return f"{self.database}-{self.assembly}-{locus}"
 
     @classmethod
     def from_row(
@@ -94,72 +56,57 @@ class SerotypeExpectation:
         source: str,
         base_dir: Path | None = None,
         remote_base_url: str | None = None,
+        db_name_map: Mapping[str, str] | None = None,
     ) -> SerotypeExpectation:
-        r"""Construct an immutable `SerotypeExpectation` from a `csv.DictReader` row."""
-        missing_raw = (row.get("missing_genes") or "").strip()
-        missing: tuple[str, ...] | None
-        if not missing_raw:
-            missing = None
-        elif missing_raw.lower() == "none":
-            missing = ()
-        else:
-            missing = tuple(x.strip() for x in re.split(r"[,;]", missing_raw) if x.strip())
+        r"""Construct an immutable `SerotypeExpectation` from a `KaptiveRow`-formatted `csv.DictReader` row."""
+        expected = KaptiveRow.from_dict(row)
+        raw_db_name = expected.Database_name.decode("utf-8").strip()
+        resolved_db = db_name_map.get(raw_db_name, raw_db_name) if db_name_map is not None else raw_db_name
 
-        min_cov_s = (row.get("min_coverage") or "").strip()
-        min_id_s = (row.get("min_identity") or "").strip()
-        sha_s = (row.get("sha256") or "").strip()
+        sha_s = (row.get("sha256") or row.get("SHA256") or "").strip()
+        notes_s = (row.get("Notes") or row.get("notes") or "").strip()
 
         return cls(
             source=source,
             base_dir=base_dir,
             remote_base_url=remote_base_url,
-            genome=(row["genome"] or "").strip(),
-            database=(row["database"] or "").strip(),
-            locus=(row["locus"] or "").strip(),
-            phenotype=(row["phenotype"] or "").strip(),
-            typeable=cls.parse_bool(row["typeable"] or ""),
-            problems=cls.parse_problems(row.get("problems") or ""),
-            missing_genes=missing,
-            min_coverage=float(min_cov_s) if min_cov_s else None,
-            min_identity=float(min_id_s) if min_id_s else None,
+            database=resolved_db,
+            expected=expected,
             sha256=sha_s.lower() if sha_s else None,
-            notes=(row.get("notes") or "").strip(),
+            notes=notes_s,
         )
 
+    def _format_mismatch(self, actual: KaptiveRow) -> str:
+        r"""Format a concise field-by-field diff message when `actual != self.expected`."""
+        diffs: list[str] = []
+        for f in fields(KaptiveRow):
+            act_val: bytes = getattr(actual, f.name)
+            exp_val: bytes = getattr(self.expected, f.name)
+            if act_val != exp_val:
+                label = f.name.replace("_details", ", details").replace("_", " ")
+                diffs.append(f"  - {label}: expected {exp_val.decode('utf-8')!r}, got {act_val.decode('utf-8')!r}")
+        note_suffix = f" (Notes: {self.notes})" if self.notes else ""
+        return f"[{self.test_id}] KaptiveRow mismatch{note_suffix}:\n" + "\n".join(diffs)
+
     def verify(self, result: SerotypingResult | None) -> None:
-        r"""Assert that `result` satisfies all declared expectations for this row."""
+        r"""Assert that `result` matches `self.expected` across all 20 biological/identifying `KaptiveRow` fields."""
+        if self.expected.Best_match_locus.lower() in (b"", b"none") and self.expected.Match_confidence in (
+            b"",
+            b"Untypeable",
+        ):
+            assert result is None, (
+                f"[{self.test_id}] Expected None result, got locus "
+                f"{result.best_locus_name.decode('utf-8')!r}"
+            )
+            return
+
         assert result is not None, f"[{self.test_id}] Serotyper returned None"
-        assert result.best_locus_name == self.locus.encode("utf-8"), (
-            f"[{self.test_id}] Expected locus {self.locus!r}, got {result.best_locus_name.decode('utf-8')!r} "
-            f"(completeness={result.best_locus_completeness:.2%})"
+        actual = replace(
+            KaptiveRow.from_result(result),
+            Kaptive_version=self.expected.Kaptive_version,
+            Database_version=self.expected.Database_version,
         )
-        assert result.phenotype == self.phenotype.encode("utf-8"), (
-            f"[{self.test_id}] Expected phenotype {self.phenotype!r}, got {result.phenotype.decode('utf-8')!r}"
-        )
-        assert result.typeable is self.typeable, (
-            f"[{self.test_id}] Expected typeable={self.typeable}, got {result.typeable} "
-            f"(problems={result.problems.to_symbols().decode()!r})"
-        )
-        if self.problems is not None:
-            assert result.problems == self.problems, (
-                f"[{self.test_id}] Expected problems={self.problems!r} "
-                f"({self.problems.to_symbols().decode()!r}), got {result.problems!r} "
-                f"({result.problems.to_symbols().decode()!r})"
-            )
-        if self.missing_genes is not None:
-            got_missing = {bytes(g).decode("utf-8") for g in result.missing_expected_genes.tolist()}
-            assert got_missing == set(self.missing_genes), (
-                f"[{self.test_id}] Expected missing_expected_genes={self.missing_genes}, "
-                f"got {sorted(got_missing)}"
-            )
-        if self.min_coverage is not None:
-            assert result.percent_coverage >= self.min_coverage, (
-                f"[{self.test_id}] Expected coverage >= {self.min_coverage}%, got {result.percent_coverage:.2f}%"
-            )
-        if self.min_identity is not None:
-            assert result.percent_identity >= self.min_identity, (
-                f"[{self.test_id}] Expected identity >= {self.min_identity}%, got {result.percent_identity:.2f}%"
-            )
+        assert actual == self.expected, self._format_mismatch(actual)
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,6 +119,20 @@ class NcbiGenomeCache:
     """
 
     _ACCESSION_RE: ClassVar[re.Pattern[str]] = re.compile(r"^GC[AF]_\d+\.\d+$")
+    _FASTA_SUFFIXES: ClassVar[tuple[str, ...]] = (
+        "",
+        ".fna.gz",
+        ".fasta.gz",
+        ".fa.gz",
+        ".fna",
+        ".fasta",
+        ".fa",
+        ".fna.bz2",
+        ".fasta.bz2",
+        ".fna.xz",
+        ".fasta.xz",
+    )
+    _REMOTE_SUFFIXES: ClassVar[tuple[str, ...]] = (".fna.gz", ".fasta.gz", ".fa.gz", ".fna", ".fasta")
     DEFAULT_BASE_URL: ClassVar[str] = "https://api.ncbi.nlm.nih.gov/datasets/v2"
 
     cache_dir: Path | None = None
@@ -228,9 +189,25 @@ class NcbiGenomeCache:
                 raise ValueError(f"SHA-256 mismatch for {label}: expected {expected_hex}, got {digest}")
 
     def resolve(self, expectation: SerotypeExpectation) -> GenomeAssembly:
-        r"""Resolve `expectation.genome` from local path, `~/.kaptive/genomes` cache, NCBI, or remote repo."""
-        spec = expectation.genome
+        r"""Resolve `expectation.assembly` from local repo, `~/.kaptive/genomes` cache, NCBI, or remote repo."""
+        spec = expectation.assembly.strip()
         cache_root = self.resolved_cache_dir
+
+        if expectation.base_dir is not None:
+            search_dirs = (
+                expectation.base_dir,
+                expectation.base_dir / "genomes",
+                expectation.base_dir / "tests",
+                expectation.base_dir / "tests" / "genomes",
+            )
+            for search_dir in search_dirs:
+                for sfx in self._FASTA_SUFFIXES:
+                    candidate = search_dir / f"{spec}{sfx}"
+                    if candidate.is_file() and GenomeAssembly._SEQUENCE_FILE_REGEX.search(candidate.name):
+                        if expectation.sha256:
+                            self._verify_sha256(candidate.read_bytes(), expectation.sha256, str(candidate))
+                        return GenomeAssembly.from_file(candidate)
+
         if self.is_ncbi_accession(spec):
             cache_root.mkdir(parents=True, exist_ok=True)
             cached_gz = cache_root / f"{spec}.fna.gz"
@@ -246,36 +223,105 @@ class NcbiGenomeCache:
             tmp_gz.replace(cached_gz)
             return GenomeAssembly.from_file(cached_gz)
 
-        if expectation.base_dir is not None:
-            for candidate in (expectation.base_dir / spec, expectation.base_dir / "tests" / spec):
-                if candidate.is_file():
-                    if expectation.sha256:
-                        self._verify_sha256(candidate.read_bytes(), expectation.sha256, str(candidate))
-                    return GenomeAssembly.from_file(candidate)
-
         if expectation.remote_base_url is not None:
-            cache_root.mkdir(parents=True, exist_ok=True)
-            safe_name = Path(spec).name
-            cached_remote = cache_root / safe_name
-            if not cached_remote.is_file():
-                url = f"{expectation.remote_base_url.rstrip('/')}/{spec.lstrip('/')}"
-                with urllib.request.urlopen(url, timeout=self.timeout) as resp:
-                    payload = resp.read()
-                self._verify_sha256(payload, expectation.sha256, url)
-                cached_remote.write_bytes(payload)
-            return GenomeAssembly.from_file(cached_remote)
+            base_url = expectation.remote_base_url.rstrip("/")
+            repo_slug = hashlib.sha1(base_url.encode("utf-8")).hexdigest()[:10]
+            remote_cache_dir = cache_root / f"repo_{repo_slug}"
+            remote_cache_dir.mkdir(parents=True, exist_ok=True)
 
-        raise FileNotFoundError(f"Could not resolve genome {spec!r} declared in {expectation.source}")
+            rel_candidates: list[str]
+            if GenomeAssembly._SEQUENCE_FILE_REGEX.search(Path(spec).name):
+                clean_spec = spec.lstrip("/")
+                rel_candidates = [clean_spec, f"genomes/{clean_spec}"]
+            else:
+                rel_candidates = []
+                for sfx in self._REMOTE_SUFFIXES:
+                    rel_candidates.append(f"genomes/{spec}{sfx}")
+                    rel_candidates.append(f"{spec}{sfx}")
+
+            for rel_path in rel_candidates:
+                safe_name = Path(rel_path).name
+                cached_remote = remote_cache_dir / safe_name
+                if cached_remote.is_file() and cached_remote.stat().st_size > 0:
+                    if expectation.sha256:
+                        self._verify_sha256(cached_remote.read_bytes(), expectation.sha256, str(cached_remote))
+                    return GenomeAssembly.from_file(cached_remote)
+
+            for rel_path in rel_candidates:
+                url = f"{base_url}/{rel_path}"
+                try:
+                    with urllib.request.urlopen(url, timeout=self.timeout) as resp:
+                        payload = resp.read()
+                except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
+                    continue
+                self._verify_sha256(payload, expectation.sha256, url)
+                safe_name = Path(rel_path).name
+                cached_remote = remote_cache_dir / safe_name
+                tmp_remote = remote_cache_dir / f".{safe_name}.{os.getpid()}.tmp"
+                tmp_remote.write_bytes(payload)
+                tmp_remote.replace(cached_remote)
+                return GenomeAssembly.from_file(cached_remote)
+
+        raise FileNotFoundError(f"Could not resolve assembly {spec!r} declared in {expectation.source}")
 
 
 @final
 class CuratedTestLoader:
-    r"""Discovers `test.tsv` tables and `[lolo_allowlist]` rules from decentralized database repositories."""
+    r"""Discovers `test.tsv` tables, local `--db-repo` sources, and `[lolo_allowlist]` rules."""
 
     REMOTE_CANDIDATES: ClassVar[tuple[str, ...]] = ("tests/test.tsv", "test.tsv")
+    REMOTE_BRANCHES: ClassVar[tuple[str, ...]] = ("main", "master")
 
     def __new__(cls) -> CuratedTestLoader:
         raise TypeError("CuratedTestLoader is a static namespace and cannot be instantiated.")
+
+    @classmethod
+    def discover_local_databases(cls, db_repos: Iterable[Path]) -> dict[str, tuple[Path, Path]]:
+        r"""Scan `--db-repo` directories for `<Database>.toml` + `.gbk` pairs keyed by database `keyword`."""
+        discovered: dict[str, tuple[Path, Path]] = {}
+        for repo_dir in db_repos:
+            if not repo_dir.is_dir():
+                continue
+            for toml_path in sorted(repo_dir.glob("*.toml")):
+                try:
+                    doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                except (OSError, tomllib.TOMLDecodeError):
+                    continue
+                kwd = doc.get("keyword")
+                gbk_rel = doc.get("genbank")
+                if isinstance(kwd, str) and isinstance(gbk_rel, str):
+                    gbk_path = repo_dir / gbk_rel
+                    if gbk_path.is_file():
+                        discovered[kwd] = (gbk_path, toml_path)
+        return discovered
+
+    @classmethod
+    def build_db_name_map(cls, local_dbs: Mapping[str, tuple[Path, Path]] | None = None) -> dict[str, str]:
+        r"""Build a lookup mapping `Database name` (and `keyword`) strings to canonical database keywords."""
+        mapping: dict[str, str] = {}
+        for kwd, (_owner, _repo, base_name) in DatabaseManager._KNOWN.items():
+            mapping[kwd] = kwd
+            mapping[base_name] = kwd
+            sidecar = DatabaseManager._DB_DIR / f"{kwd}.json"
+            if sidecar.is_file():
+                try:
+                    meta = json.loads(sidecar.read_text(encoding="utf-8"))
+                    if isinstance(meta_name := meta.get("name"), str):
+                        mapping[meta_name] = kwd
+                except (OSError, ValueError):
+                    pass
+
+        if local_dbs:
+            for kwd, (gbk_path, toml_path) in local_dbs.items():
+                mapping[kwd] = kwd
+                mapping[gbk_path.stem] = kwd
+                try:
+                    doc = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                    if isinstance(doc_name := doc.get("name"), str):
+                        mapping[doc_name] = kwd
+                except (OSError, tomllib.TOMLDecodeError):
+                    pass
+        return mapping
 
     @classmethod
     def parse_tsv_text(
@@ -285,44 +331,80 @@ class CuratedTestLoader:
         source: str,
         base_dir: Path | None = None,
         remote_base_url: str | None = None,
+        db_name_map: Mapping[str, str] | None = None,
     ) -> tuple[SerotypeExpectation, ...]:
-        r"""Parse TSV content into an immutable tuple of `SerotypeExpectation` records."""
+        r"""Parse `KaptiveRow`-formatted TSV content into an immutable tuple of `SerotypeExpectation` records."""
         lines = [ln for ln in text.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
         if not lines:
             return ()
+        resolved_map = db_name_map if db_name_map is not None else cls.build_db_name_map()
         reader = csv.DictReader(lines, delimiter="\t")
         return tuple(
-            SerotypeExpectation.from_row(row, source=source, base_dir=base_dir, remote_base_url=remote_base_url)
+            SerotypeExpectation.from_row(
+                row,
+                source=source,
+                base_dir=base_dir,
+                remote_base_url=remote_base_url,
+                db_name_map=resolved_map,
+            )
             for row in reader
         )
 
     @classmethod
-    def load_file(cls, path: Path) -> tuple[SerotypeExpectation, ...]:
+    def load_file(
+        cls,
+        path: Path,
+        *,
+        db_name_map: Mapping[str, str] | None = None,
+    ) -> tuple[SerotypeExpectation, ...]:
         r"""Load `SerotypeExpectation` rows from a local `test.tsv` file."""
         if not path.is_file():
             return ()
-        return cls.parse_tsv_text(path.read_text(encoding="utf-8"), source=str(path), base_dir=path.parent)
+        return cls.parse_tsv_text(
+            path.read_text(encoding="utf-8"),
+            source=str(path),
+            base_dir=path.parent,
+            db_name_map=db_name_map,
+        )
 
     @classmethod
-    def load_remote_known_repos(cls, timeout: float = 15.0) -> tuple[SerotypeExpectation, ...]:
+    def load_remote_known_repos(
+        cls,
+        *,
+        db_name_map: Mapping[str, str] | None = None,
+        timeout: float = 15.0,
+    ) -> tuple[SerotypeExpectation, ...]:
         r"""Probe unique `(owner, repo)` pairs in `DatabaseManager._KNOWN` for `tests/test.tsv` or `test.tsv`."""
         seen_repos: set[tuple[str, str]] = set()
         cases: list[SerotypeExpectation] = []
+        resolved_map = db_name_map if db_name_map is not None else cls.build_db_name_map()
         for owner, repo, _ in DatabaseManager._KNOWN.values():
             if (owner, repo) in seen_repos:
                 continue
             seen_repos.add((owner, repo))
-            repo_root = f"https://raw.githubusercontent.com/{owner}/{repo}/main"
-            for rel_tsv in cls.REMOTE_CANDIDATES:
-                url = f"{repo_root}/{rel_tsv}"
-                try:
-                    with urllib.request.urlopen(url, timeout=timeout) as resp:
-                        text = resp.read().decode("utf-8")
-                    parent_url = url.rsplit("/", 1)[0]
-                    cases.extend(cls.parse_tsv_text(text, source=url, remote_base_url=parent_url))
+            found_for_repo = False
+            for branch in cls.REMOTE_BRANCHES:
+                repo_root = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}"
+                for rel_tsv in cls.REMOTE_CANDIDATES:
+                    url = f"{repo_root}/{rel_tsv}"
+                    try:
+                        with urllib.request.urlopen(url, timeout=timeout) as resp:
+                            text = resp.read().decode("utf-8")
+                        parent_url = url.rsplit("/", 1)[0]
+                        cases.extend(
+                            cls.parse_tsv_text(
+                                text,
+                                source=url,
+                                remote_base_url=parent_url,
+                                db_name_map=resolved_map,
+                            )
+                        )
+                        found_for_repo = True
+                        break
+                    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
+                        continue
+                if found_for_repo:
                     break
-                except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
-                    continue
         return tuple(cases)
 
     @classmethod
@@ -334,23 +416,26 @@ class CuratedTestLoader:
         include_remote: bool = False,
     ) -> tuple[SerotypeExpectation, ...]:
         r"""Aggregate deduplicated `SerotypeExpectation` cases across `--test-tsv`, `--db-repo`, and remote repos."""
+        repo_list = tuple(db_repos)
+        local_dbs = cls.discover_local_databases(repo_list)
+        name_map = cls.build_db_name_map(local_dbs)
         merged: dict[tuple[str, str], SerotypeExpectation] = {}
 
-        for tsv_path in tsv_files:
-            for c in cls.load_file(tsv_path):
-                merged[(c.database, c.genome)] = c
+        if include_remote:
+            for c in cls.load_remote_known_repos(db_name_map=name_map):
+                merged[(c.database, c.assembly)] = c
 
-        for repo_dir in db_repos:
+        for repo_dir in repo_list:
             for rel in cls.REMOTE_CANDIDATES:
                 candidate = repo_dir / rel
                 if candidate.is_file():
-                    for c in cls.load_file(candidate):
-                        merged[(c.database, c.genome)] = c
+                    for c in cls.load_file(candidate, db_name_map=name_map):
+                        merged[(c.database, c.assembly)] = c
                     break
 
-        if include_remote:
-            for c in cls.load_remote_known_repos():
-                merged[(c.database, c.genome)] = c
+        for tsv_path in tsv_files:
+            for c in cls.load_file(tsv_path, db_name_map=name_map):
+                merged[(c.database, c.assembly)] = c
 
         return tuple(merged.values())
 
@@ -385,12 +470,13 @@ class CuratedTestLoader:
 
         if include_remote and db_keyword in DatabaseManager._KNOWN:
             owner, repo, db_base = DatabaseManager._KNOWN[db_keyword]
-            url = f"https://raw.githubusercontent.com/{owner}/{repo}/main/{db_base}.toml"
-            try:
-                with urllib.request.urlopen(url, timeout=timeout) as resp:
-                    doc = tomllib.loads(resp.read().decode("utf-8"))
-                return cls.parse_allowlist_section(doc.get("lolo_allowlist"))
-            except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
-                return ()
+            for branch in cls.REMOTE_BRANCHES:
+                url = f"https://raw.githubusercontent.com/{owner}/{repo}/{branch}/{db_base}.toml"
+                try:
+                    with urllib.request.urlopen(url, timeout=timeout) as resp:
+                        doc = tomllib.loads(resp.read().decode("utf-8"))
+                    return cls.parse_allowlist_section(doc.get("lolo_allowlist"))
+                except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError):
+                    continue
 
         return ()

@@ -7,13 +7,16 @@ report files adhering to original Kaptive or standard PHA4GE reporting formats.
 """
 
 from abc import ABC, abstractmethod
-from collections.abc import Iterable, Iterator
+from collections.abc import Mapping
 from dataclasses import dataclass, fields
 from typing import Self
 
 import numpy as np
 
 from kaptive.serotyping.models import GeneState, SerotypingProblem, SerotypingResult
+
+_STATE_SUFFIXES = np.array([b"", b",partial", b",truncated", b",below_id_threshold"], dtype=np.bytes_)
+_STATE_SUFFIXES.flags.writeable = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -56,45 +59,6 @@ class ReportRow(ABC):
                 populated with result fields.
         """
         ...
-
-    @classmethod
-    def _parse_header_line(cls, header_line: bytes) -> list[str]:
-        r"""Parse a raw TSV header line into dataclass field names.
-
-        Args:
-            header_line (bytes): The raw UTF-8 encoded header bytes.
-
-        Returns:
-            list[str]: Ordered list of field names.
-        """
-        return header_line.rstrip(b"\r\n").decode("utf-8").split("\t")
-
-    @classmethod
-    def read_tsv(cls, lines: Iterable[bytes]) -> Iterator[Self]:
-        r"""Parse an iterable of TSV byte lines into report row instances.
-
-        Args:
-            lines (Iterable[bytes]): An iterable of byte strings (e.g. an open binary file).
-
-        Yields:
-            Self: Parsed instances of the concrete [`ReportRow`][kaptive.serotyping.io.ReportRow] subclass.
-        """
-        line_iter = iter(lines)
-        try:
-            header_line = next(line_iter)
-        except StopIteration:
-            return
-
-        field_names = cls._parse_header_line(header_line)
-        expected_fields = {f.name for f in fields(cls)}
-
-        for line in line_iter:
-            line = line.rstrip(b"\r\n")
-            if not line:
-                continue
-            values = line.split(b"\t")
-            kwargs = {name: val for name, val in zip(field_names, values) if name in expected_fields}
-            yield cls(**kwargs)
 
 
 @dataclass(slots=True, frozen=True)
@@ -176,17 +140,33 @@ class KaptiveRow(ReportRow):
         return b"\t".join(headers) + b"\n"
 
     @classmethod
-    def _parse_header_line(cls, header_line: bytes) -> list[str]:
-        r"""Parse a legacy Kaptive TSV header line back into dataclass field names.
+    def from_dict(cls, row: Mapping[str, str | bytes | None]) -> Self:
+        r"""Construct a [`KaptiveRow`][kaptive.serotyping.io.KaptiveRow] from a parsed TSV row mapping.
+
+        Accepts either human-readable TSV column headers emitted by [`header`][kaptive.serotyping.io.KaptiveRow.header]
+        (e.g. `'Expected genes in locus, details'`) or attribute names (e.g. `'Expected_genes_in_locus_details'`).
 
         Args:
-            header_line (bytes): The raw UTF-8 encoded header bytes.
+            row (Mapping[str, str | bytes | None]): Mapping from column header or field name to cell value.
 
         Returns:
-            list[str]: Ordered list of dataclass field names.
+            Self: Populated [`KaptiveRow`][kaptive.serotyping.io.KaptiveRow] instance.
+
+        Raises:
+            KeyError: If any required `KaptiveRow` column is absent from `row`.
         """
-        headers = header_line.rstrip(b"\r\n").split(b"\t")
-        return [h.replace(b", details", b"_details").replace(b" ", b"_").decode("utf-8") for h in headers]
+        kwargs: dict[str, bytes] = {}
+        for f in fields(cls):
+            header_key = f.name.replace("_details", ", details").replace("_", " ")
+            if header_key in row and row[header_key] is not None:
+                raw = row[header_key]
+            elif f.name in row and row[f.name] is not None:
+                raw = row[f.name]
+            else:
+                raise KeyError(f"Missing required KaptiveRow column {header_key!r}")
+            assert raw is not None
+            kwargs[f.name] = raw.encode("utf-8") if isinstance(raw, str) else bytes(raw)
+        return cls(**kwargs)
 
     @classmethod
     def from_result(cls, result: SerotypingResult) -> "KaptiveRow":
@@ -212,8 +192,6 @@ class KaptiveRow(ReportRow):
         extra = hits.is_extra
         unexp = ~exp & ~extra
 
-        state_suffixes = np.array([b"", b",partial", b",truncated", b",below_id_threshold"], dtype=np.bytes_)
-
         def _format_genes(mask: np.ndarray) -> bytes:
             r"""Construct semicolon-separated gene details in vectorized byte space.
 
@@ -235,7 +213,7 @@ class KaptiveRow(ReportRow):
                     ),
                     np.strings.mod(b",%.2f%%", result.gene_hits.coverages[indices]),
                 ),
-                state_suffixes[states[indices]],
+                _STATE_SUFFIXES[states[indices]],
             )
             return b";".join(entries.tolist())
 

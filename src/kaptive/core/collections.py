@@ -8,7 +8,7 @@ vectorized containers across Kaptive.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Sequence
 from typing import Any, Protocol, Self, TypeAlias, TypeVar, overload
 
 import numpy as np
@@ -53,21 +53,6 @@ class BatchedContainer(Protocol):
 
         Returns:
             Self: An empty instance of the container.
-        """
-        ...
-
-    @classmethod
-    def concat(cls, batches: Iterable[Self]) -> Self:
-        r"""Concatenate multiple collections into a single, larger collection.
-
-        Args:
-            batches (Iterable[Self]): An iterable of collections of the same type.
-
-        Returns:
-            Self: A new, combined collection.
-
-        Raises:
-            ValueError: If the input iterable is empty or contains incompatible batches.
         """
         ...
 
@@ -121,3 +106,48 @@ class RaggedArrayContainer(RecordContainer[T], Protocol[T]):
     def lengths(self) -> npt.NDArray[np.int32]:
         r"""Number of elements in the flat array for each record."""
         ...
+
+
+# Helpers --------------------------------------------------------------------------------------------------------------
+def offsets_from_lengths(lengths: npt.NDArray[np.integer[Any]]) -> npt.NDArray[np.int32]:
+    r"""Compute 0-based exclusive prefix-sum `int32` offsets from a 1D array of lengths.
+
+    Args:
+        lengths (npt.NDArray[np.integer]): 1D array of non-negative element counts per record.
+
+    Returns:
+        npt.NDArray[np.int32]: 1D `int32` start offsets of identical length (`offsets[0] == 0`).
+    """
+    n = len(lengths)
+    offsets = np.zeros(n, dtype=np.int32)
+    if n > 1:
+        np.cumsum(lengths[:-1], dtype=np.int32, out=offsets[1:])
+    return offsets
+
+
+def freeze_bytes_array(
+    val: npt.NDArray[Any] | Sequence[str | bytes | None] | None,
+) -> npt.NDArray[np.bytes_]:
+    r"""Coerce an array or sequence of strings/bytes into a read-only `np.bytes_` array (`S1` if empty).
+
+    Args:
+        val (npt.NDArray | Sequence[str | bytes | None] | None): Input array, sequence of `str | bytes`, or `None`.
+
+    Returns:
+        npt.NDArray[np.bytes_]: Read-only 1D `np.bytes_` array with `itemsize >= 1`.
+    """
+    if val is None:
+        arr = np.empty(0, dtype="S1")
+    elif isinstance(val, np.ndarray) and val.dtype.kind in ("S", "a"):
+        arr = val if val.dtype.itemsize > 0 else val.astype("S1")
+    elif isinstance(val, np.ndarray) and val.dtype.kind == "U":
+        arr = np.strings.encode(val, "utf-8") if len(val) > 0 else np.empty(0, dtype="S1")
+    elif isinstance(val, (list, tuple)):
+        encoded = [x.encode("utf-8") if isinstance(x, str) else (bytes(x) if x is not None else b"") for x in val]
+        arr = np.array(encoded, dtype=np.bytes_) if encoded else np.empty(0, dtype="S1")
+    else:
+        arr = np.asarray(val, dtype=np.bytes_)
+    if arr.dtype.itemsize == 0:
+        arr = arr.astype("S1")
+    arr.flags.writeable = False
+    return arr
