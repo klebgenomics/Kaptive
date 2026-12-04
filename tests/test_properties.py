@@ -846,9 +846,17 @@ class TestDatabaseCompilationAndSchemaProperties:
         fig_single = single_plotter(res)
         fig_comp = comp_plotter(comps)
         assert "loc_a" in str(fig_single.layout.title.text)
+        assert isinstance(fig_single.data[-1].x, np.ndarray)
         assert len(fig_single.data[-1].x) == 5 * int(np.sum(res.gene_hits.is_inside))
-        assert isinstance(fig_single.data[-1].text, np.ndarray)
+        assert isinstance(fig_single.data[-1].text, tuple)
         assert len(fig_comp.data) > 0
+
+        import orjson
+
+        for fig_obj in (fig_single, fig_comp):
+            raw_bytes = orjson.dumps(fig_obj.to_plotly_json(), option=orjson.OPT_SERIALIZE_NUMPY)
+            assert len(raw_bytes) > 0
+            assert len(fig_obj.to_json(engine="orjson")) > 0
 
     def test_phenotype_as_suffix_compilation_and_priority_resolution(self) -> None:
         g_wbap = self._make_orf(201, 280)  # 840 bp

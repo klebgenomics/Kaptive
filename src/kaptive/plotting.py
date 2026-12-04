@@ -421,9 +421,9 @@ class GeneGlyphPlotter:
                 y=hy,
                 mode="markers",
                 marker=dict(size=1, color="rgba(0,0,0,0)"),
-                text=np.repeat(hover_texts_arr, len(_GENE_ANCHOR_FRACS)),
+                text=np.repeat(hover_texts_arr, len(_GENE_ANCHOR_FRACS)).tolist(),
                 hoverinfo="text",
-                hoverlabel=dict(bgcolor=np.repeat(hover_colors, len(_GENE_ANCHOR_FRACS))),
+                hoverlabel=dict(bgcolor=np.repeat(hover_colors, len(_GENE_ANCHOR_FRACS)).tolist()),
                 showlegend=False,
             )
         )
@@ -563,7 +563,7 @@ class SerotypingResultPlotter(BasePlotter):
             xaxis=dict(
                 tickmode="array",
                 tickvals=tick_vals,
-                ticktext=tick_text,
+                ticktext=tick_text.tolist(),
                 showgrid=False,
                 zeroline=False,
             ),
@@ -851,7 +851,7 @@ class LocusComparisonPlotter(BasePlotter):
                             y=ly,
                             mode="markers",
                             marker=dict(size=1, color="rgba(0,0,0,0)"),
-                            text=np.repeat(link_texts, len(_RIBBON_SPINE_FRACS)),
+                            text=np.repeat(link_texts, len(_RIBBON_SPINE_FRACS)).tolist(),
                             hoverinfo="text",
                             hoverlabel=dict(bgcolor=color),
                             legendgroup=name,
@@ -901,7 +901,7 @@ class LocusComparisonPlotter(BasePlotter):
             yaxis=dict(
                 tickmode="array",
                 tickvals=y_positions,
-                ticktext=decoded_locus_names,
+                ticktext=decoded_locus_names.tolist(),
                 showgrid=False,
                 zeroline=False,
             ),
