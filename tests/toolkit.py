@@ -454,7 +454,8 @@ class LocusCrossValidator:
             f"Self-typing completeness < 100% for {fold.locus_name}: {sr.best_locus_completeness:.2%}"
         )
         assert sr.typeable is True, (
-            f"Self-typing failed typeability for {fold.locus_name} (problems={sr.problems.to_symbols().decode()!r})"
+            f"Self-typing failed typeability for {fold.locus_name} "
+            f"(problems={sr.problems.to_symbols(len(sr.locus_pieces)).decode()!r})"
         )
         disq = sr.problems & self._DISQUALIFYING_PROBLEMS
         assert disq == SerotypingProblem.NONE, (
@@ -492,7 +493,7 @@ class LocusCrossValidator:
                     f"[phenotype_logic] inactive_genes or add to [lolo_allowlist]."
                 )
             else:
-                prob_sym = lr.problems.to_symbols().decode("utf-8")
+                prob_sym = lr.problems.to_symbols(len(lr.locus_pieces)).decode("utf-8")
                 prob_desc = f"problems={prob_sym!r}" if prob_sym else "zero problems"
                 self._report_curation_issue(
                     f"LOLO indistinguishable locus pair when holding out {fold.locus_name!r}: "

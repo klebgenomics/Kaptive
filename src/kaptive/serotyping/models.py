@@ -69,19 +69,26 @@ class SerotypingProblem(IntFlag):
 
     SYMBOLS: ClassVar[tuple[bytes, ...]]
 
-    def to_symbols(self) -> bytes:
+    def to_symbols(self, n_pieces: int | None = None) -> bytes:
         r"""Render the bitflag combination into formatted symbol bytes for TSV reporting.
+
+        Args:
+            n_pieces (int | None): Optional locus piece count formatted directly after `?` when
+                [`FRAGMENTED`][kaptive.serotyping.models.SerotypingProblem.FRAGMENTED] is set.
 
         Returns:
             bytes: ASCII byte string containing concatenation of active problem symbols.
         """
-        return self.SYMBOLS[self.value]
+        sym = self.SYMBOLS[self.value]
+        if n_pieces is not None and (self & SerotypingProblem.FRAGMENTED):
+            return b"?%d%b" % (n_pieces, sym[1:])
+        return sym
 
 
 _serotyping_flags = (
     (SerotypingProblem.FRAGMENTED.value, b"?"),
-    (SerotypingProblem.UNEXPECTED_GENES.value, b"+"),
     (SerotypingProblem.MISSING_GENES.value, b"-"),
+    (SerotypingProblem.UNEXPECTED_GENES.value, b"+"),
     (SerotypingProblem.NOVEL_GENES.value, b"*"),
     (SerotypingProblem.TRUNCATED_GENES.value, b"!"),
 )
@@ -466,6 +473,7 @@ class SerotypingResult:
         typeable (bool): Flag indicating if confidence criteria for serotype call were met.
         missing_expected_genes (npt.NDArray[np.bytes_]): 1D byte string array of missing expected locus gene IDs.
         expected_gene_count (int): Invariant total count of expected genes in the best-matching reference locus.
+        id_threshold (float): Database amino acid percent identity threshold used to flag `,below_id_threshold` genes.
     """
 
     kaptive_version: bytes
@@ -492,6 +500,7 @@ class SerotypingResult:
     typeable: bool
     missing_expected_genes: npt.NDArray[np.bytes_]
     expected_gene_count: int = -1
+    id_threshold: float = 0.0
     problems: SerotypingProblem = field(init=False)
 
     def __post_init__(self) -> None:
@@ -570,6 +579,7 @@ class SerotypingResult:
             typeable=data["typeable"],
             missing_expected_genes=data.get("missing_expected_genes", []),
             expected_gene_count=int(data.get("expected_gene_count", -1)),
+            id_threshold=float(data.get("id_threshold", 0.0)),
             locus_seqs=Sequences.from_dict(data["locus_seqs"]),
             gene_seqs=Sequences.from_dict(data["gene_seqs"]),
             translations=Sequences.from_dict(data["translations"]),
@@ -626,6 +636,7 @@ class SerotypingResult:
                 else []
             ),
             "expected_gene_count": self.expected_gene_count,
+            "id_threshold": self.id_threshold,
             "problems": self.problems,
             "locus_pieces": self.locus_pieces.to_dict(),
             "gene_hits": self.gene_hits.to_dict(),

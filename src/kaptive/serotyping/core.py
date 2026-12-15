@@ -90,6 +90,8 @@ class Serotyper:
         min_gene_coverage (float): Minimum gene alignment coverage fraction (`blen / q_len`) for Stage-1 locus scoring.
         n_best (int): Number of top Stage-1 candidate loci aligned at full length in Stage 2.
         partial_edge_tolerance (int): Base pair distance tolerance from contig boundaries for identifying partial genes.
+        truncation_threshold (float): Minimum translated protein coverage fraction (`< 0.95` marks non-partial
+            expected, extra, or in-locus genes as truncated).
         threads (int): Number of worker threads for `rammappy` indexing and alignment (`0` for all cores).
         protein_aligner (PairwiseAligner): Stateless banded Gotoh protein aligner instance.
     """
@@ -102,6 +104,7 @@ class Serotyper:
     min_gene_coverage: float = 0.50
     n_best: int = 3
     partial_edge_tolerance: int = 5
+    truncation_threshold: float = 0.95
     threads: int = 1
     protein_aligner: PairwiseAligner = PairwiseAligner()
     _gene_queries: tuple[tuple[bytes, memoryview], ...] = field(init=False, repr=False)
@@ -402,7 +405,8 @@ class Serotyper:
 
         # Stage 2: Full-length locus discrimination (do_cigar=True, argmax(AS)) & LocusPieces reconstruction -----------
         best_locus_idx = int(cand_indices[0])
-        best_dp_score = -1
+        best_dp_score: float = -1.0
+        weight_stage2_completeness = bool(np.max(locus_completeness[cand_indices]) >= 0.75)
         best_piece_tuples: tuple[list[int], list[int], list[int], list[int]] = ([], [], [], [])
         max_locus_len = self._max_locus_length
 
@@ -493,8 +497,13 @@ class Serotyper:
                         p_strands.append(strand_val)
                         p_qorder.append(int(np.min(sub.q_starts[cm])))
 
-                    if p_ctgs and cand_dp_score > best_dp_score:
-                        best_dp_score = cand_dp_score
+                    cand_rank_score = (
+                        float(cand_dp_score) * float(locus_completeness[g_l_idx])
+                        if weight_stage2_completeness
+                        else float(cand_dp_score)
+                    )
+                    if p_ctgs and cand_rank_score > best_dp_score:
+                        best_dp_score = cand_rank_score
                         best_locus_idx = g_l_idx
                         ord_p = np.argsort(p_qorder)
                         best_piece_tuples = (
@@ -505,7 +514,9 @@ class Serotyper:
                         )
 
         best_locus_name = bytes(self.db.loci.ids[best_locus_idx])
-        best_locus_score_val = float(best_dp_score) if best_dp_score >= 0 else float(final_locus_scores[best_locus_idx])
+        best_locus_score_val = (
+            float(best_dp_score) if best_dp_score >= 0.0 else float(final_locus_scores[best_locus_idx])
+        )
 
         e_off = int(self._expected_gene_offsets[best_locus_idx])
         e_end = int(self._expected_gene_offsets[best_locus_idx + 1])
@@ -742,8 +753,9 @@ class Serotyper:
         gene_states = np.full(len(gene_hits), GeneState.NORMAL.value, dtype=np.int8)
         is_partial = culled_alns.is_partial(self.partial_edge_tolerance)
 
-        # A partial gene colliding with a contig edge is excluded from being truncated
-        is_truncated = (~is_partial) & (prot_covs < 0.90)
+        # Contig-edge partial hits and unexpected genes outside the locus are excluded from truncation (v3.0.0 parity)
+        is_out_unexpected = (~gene_hits.is_inside) & (~gene_hits.is_expected) & (~gene_hits.is_extra)
+        is_truncated = (~is_partial) & (~is_out_unexpected) & (prot_covs < self.truncation_threshold)
         gene_states[is_partial] = GeneState.PARTIAL.value
         gene_states[is_truncated] = GeneState.TRUNCATED.value
         prot_alns = self.protein_aligner.align_indexed(
@@ -780,17 +792,20 @@ class Serotyper:
         phenotypes = self.db.phenotypes
 
         if len(phenotypes) > 0:
-            # A cluster is considered 'active' if it's found NORMAL or PARTIAL
-            q_active = np.zeros(len(self.db.cluster_keys), dtype=bool)
-            is_active = (gene_states == GeneState.NORMAL.value) | (gene_states == GeneState.PARTIAL.value)
-            if np.any(is_active):
-                active_clusters = self.db.gene_cluster_ids[gene_hits.gene_indices[is_active]]
-                q_active[active_clusters] = True
+            # Extra-gene rules require all specified extra gene clusters to be present and non-truncated (v3.0.0 parity)
+            q_extra_active = np.zeros(len(self.db.cluster_keys), dtype=np.int8)
+            is_extra_active = gene_hits.is_extra & (gene_states != GeneState.TRUNCATED.value)
+            if np.any(is_extra_active):
+                q_extra_active[self.db.gene_cluster_ids[gene_hits.gene_indices[is_extra_active]]] = 1
 
-            # Vectorized rule evaluation using BLAS matrix multiplication
             locus_match = phenotypes.locus_masks[:, best_locus_idx]
-            q_active_int = q_active.astype(np.int8)
-            extra_match = np.dot(phenotypes.extra_masks, q_active_int) == phenotypes.extra_counts
+            extra_match = np.dot(phenotypes.extra_masks, q_extra_active) == phenotypes.extra_counts
+
+            # Inactive-gene rules fire strictly on observed TRUNCATED expected genes (never on missing '-' or NOVEL '*')
+            q_exp_truncated = np.zeros(len(self.db.cluster_keys), dtype=np.int8)
+            is_exp_truncated = gene_hits.is_expected & (gene_states == GeneState.TRUNCATED.value)
+            if np.any(is_exp_truncated):
+                q_exp_truncated[self.db.gene_cluster_ids[gene_hits.gene_indices[is_exp_truncated]]] = 1
 
             expected_mask = np.zeros(len(self.db.cluster_keys), dtype=np.int8)
             expected_clusters = self.db.gene_cluster_ids[expected_gene_indices]
@@ -798,9 +813,7 @@ class Serotyper:
 
             applicable_inactive_masks = phenotypes.inactive_masks & expected_mask
             has_applicable_inactive = applicable_inactive_masks.sum(axis=1) > 0
-
-            q_inactive_int = (~q_active).astype(np.int8)
-            inactive_hits = np.dot(applicable_inactive_masks, q_inactive_int)
+            inactive_hits = np.dot(applicable_inactive_masks, q_exp_truncated)
 
             inactive_match = (~self._has_inactive_rule) | (has_applicable_inactive & (inactive_hits > 0))
 
@@ -809,7 +822,10 @@ class Serotyper:
                 is_suffix = phenotypes.as_suffix[valid_indices]
 
                 if len(replacements := valid_indices[~is_suffix]) > 0:
-                    best_rep_idx = replacements[np.argmax(phenotypes.priorities[replacements])]
+                    rep_scores = phenotypes.priorities[replacements].astype(np.int32) * 128 + phenotypes.extra_counts[
+                        replacements
+                    ].astype(np.int32)
+                    best_rep_idx = replacements[np.argmax(rep_scores)]
                     base_phenotype = bytes(phenotypes.ids[best_rep_idx])
 
                 if len(suffixes := valid_indices[is_suffix]) > 0:
@@ -860,6 +876,7 @@ class Serotyper:
             typeable=typeable,
             missing_expected_genes=missing_expected_genes,
             expected_gene_count=expected_gene_count,
+            id_threshold=float(self.db.metadata.id_threshold),
         )
 
     def __call__(self, genome: GenomeAssembly | str | Path) -> SerotypingResult | None:

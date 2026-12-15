@@ -86,7 +86,7 @@ class Database:
         [`Phenotypes`][kaptive.db.models.Phenotypes]
     """
 
-    SCHEMA_VERSION: ClassVar[int] = 3
+    SCHEMA_VERSION: ClassVar[int] = 4
 
     metadata: DatabaseMetadata
     loci: Sequences
@@ -507,7 +507,12 @@ class Database:
             # 4. Append final locus metadata
             locus_records.append(locus_record)
             locus_names_str.append(locus_name)
-            serotype_names.append(serotype or "")
+            clean_serotype = (serotype or "").strip()
+            if not extra and (not clean_serotype or clean_serotype.lower() == "unknown"):
+                resolved_serotype = f"unknown ({locus_name})"
+            else:
+                resolved_serotype = clean_serotype
+            serotype_names.append(resolved_serotype)
             locus_intervals.append(intervals)
             extra_genes.extend([extra] * local_gene_idx)
 

@@ -212,10 +212,8 @@ __marimo__/
 
 # Custom
 .agents/
-scratch/
 docs/javascripts/deepl-api-config.js
-docs/kaptive_web/
-scripts/train_ml_model.py
-.karva_cache/
-ab_k_check/
+
+ab_check/
 kp_check/
+ko_check/

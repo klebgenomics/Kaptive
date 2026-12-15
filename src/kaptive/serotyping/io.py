@@ -15,8 +15,8 @@ import numpy as np
 
 from kaptive.serotyping.models import GeneState, SerotypingProblem, SerotypingResult
 
-_STATE_SUFFIXES = np.array([b"", b",partial", b",truncated", b",below_id_threshold"], dtype=np.bytes_)
-_STATE_SUFFIXES.flags.writeable = False
+_STRUCTURAL_SUFFIXES = np.array([b"", b",partial", b",truncated", b""], dtype=np.bytes_)
+_STRUCTURAL_SUFFIXES.flags.writeable = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -205,15 +205,23 @@ class KaptiveRow(ReportRow):
             if indices.size == 0:
                 return b""
 
+            sub_states = states[indices]
+            is_below = (sub_states == GeneState.NOVEL.value) | (
+                result.protein_identities[indices] < result.id_threshold
+            )
+            below_suffixes = np.where(is_below, b",below_id_threshold", b"")
             entries = np.strings.add(
                 np.strings.add(
                     np.strings.add(
-                        result.gene_seqs.ids[indices],
-                        np.strings.mod(b",%.2f%%", result.protein_identities[indices]),
+                        np.strings.add(
+                            result.gene_seqs.ids[indices],
+                            np.strings.mod(b",%.2f%%", result.protein_identities[indices]),
+                        ),
+                        np.strings.mod(b",%.2f%%", result.gene_hits.coverages[indices]),
                     ),
-                    np.strings.mod(b",%.2f%%", result.gene_hits.coverages[indices]),
+                    _STRUCTURAL_SUFFIXES[sub_states],
                 ),
-                _STATE_SUFFIXES[states[indices]],
+                below_suffixes,
             )
             return b";".join(entries.tolist())
 
@@ -247,12 +255,12 @@ class KaptiveRow(ReportRow):
             Best_match_locus=result.best_locus_name,
             Best_match_type=result.phenotype,
             Match_confidence=b"Typeable" if result.typeable else b"Untypeable",
-            Problems=result.problems.to_symbols(),
+            Problems=result.problems.to_symbols(len(result.locus_pieces)),
             Identity=b"%.2f%%" % result.percent_identity,
             Coverage=b"%.2f%%" % result.percent_coverage,
             Length_discrepancy=b"n/a"
             if (result.length_discrepancy is None or np.isnan(result.length_discrepancy))
-            else b"%d" % int(result.length_discrepancy),
+            else b"%d bp" % int(result.length_discrepancy),
             Expected_genes_in_locus=exp_in_str,
             Expected_genes_in_locus_details=_format_genes(mask_exp_in),
             Missing_expected_genes=(

@@ -474,6 +474,15 @@ class TestToolkitProperties:
     def test_problem_symbol_bijection(self) -> None:
         seen_symbols = {SerotypingProblem(bits).to_symbols() for bits in range(32)}
         assert len(seen_symbols) == 32
+        all_flags = (
+            SerotypingProblem.FRAGMENTED
+            | SerotypingProblem.MISSING_GENES
+            | SerotypingProblem.UNEXPECTED_GENES
+            | SerotypingProblem.NOVEL_GENES
+            | SerotypingProblem.TRUNCATED_GENES
+        )
+        assert all_flags.to_symbols() == b"?-+*!"
+        assert all_flags.to_symbols(6) == b"?6-+*!"
 
     def test_curated_tsv_and_allowlist_parsing(self, tmp_path: Path) -> None:
         import gzip
@@ -614,7 +623,8 @@ class TestDatabaseCompilationAndSchemaProperties:
         toml_path.write_text(toml_text, encoding="utf-8")
 
         db = Database.from_genbank(gbk_path)
-        assert db.schema_version == Database.SCHEMA_VERSION == 3
+        assert db.schema_version == Database.SCHEMA_VERSION == 4
+        np.testing.assert_array_equal(db.serotypes, np.array([b"type_0", b""], dtype=np.bytes_))
         assert not db.loci.ids.flags.writeable
         assert not db.genes.ids.flags.writeable
         assert not db.serotypes.flags.writeable
@@ -629,6 +639,29 @@ class TestDatabaseCompilationAndSchemaProperties:
         np.testing.assert_array_equal(db_mem.genes.seqs, db.genes.seqs)
         np.testing.assert_array_equal(db_mem.ref_prot_lengths, db.ref_prot_lengths)
         np.testing.assert_array_equal(db_mem.uniq_gene_indices, db.uniq_gene_indices)
+
+        unk_gbk = (
+            gbk_text.replace(
+                '/note="locus: loc_0"\n                     /note="type: type_0"',
+                '/note="locus: KL125"\n                     /note="type: unknown"',
+            )
+            + "LOCUS       REC2                      90 bp    DNA     linear   BCT 01-JAN-2026\n"
+            "FEATURES             Location/Qualifiers\n"
+            "     source          1..90\n"
+            '                     /note="locus: KL126"\n'
+            "     CDS             1..90\n"
+            '                     /gene="gB"\n'
+            '                     /product="enzyme_b"\n'
+            "ORIGIN\n"
+            f"        1 {seq_90[:60]}\n"
+            f"       61 {seq_90[60:90]}\n"
+            "//\n"
+        )
+        db_unk = Database.from_bytes(unk_gbk.encode("utf-8"), toml_path.read_bytes())
+        np.testing.assert_array_equal(
+            db_unk.serotypes,
+            np.array([b"unknown (KL125)", b"", b"unknown (KL126)"], dtype=np.bytes_),
+        )
 
         np.testing.assert_array_equal(db.loci.ids, np.array([b"loc_0", b"extra_0"], dtype=np.bytes_))
         np.testing.assert_array_equal(
@@ -988,6 +1021,148 @@ class TestDatabaseCompilationAndSchemaProperties:
         res_rep_sfx = serotyper(asm_rep_sfx)
         assert res_rep_sfx is not None and res_rep_sfx.phenotype == b"K1-null_hv"
 
+        # 4. 92.8% stop codon (< 95% truncation_threshold, >= 90%) triggers TRUNCATED and K1-null
+        trunc_92_wbap = g_wbap[:780] + b"TAA" + g_wbap[783:]
+        ctg_trunc_92 = np.concatenate(
+            (flanks[0].seq, np.frombuffer(trunc_92_wbap + intergenic + g_wzy, dtype=np.uint8), flanks[1].seq)
+        )
+        res_92 = serotyper(
+            GenomeAssembly(id=b"asm_92", contigs=Sequences.from_records([SeqRecord(b"ctg_0", ctg_trunc_92)]))
+        )
+        assert res_92 is not None and res_92.phenotype == b"K1-null"
+        assert SerotypingProblem.TRUNCATED_GENES in res_92.problems
+
+        # 5. Missing wbaP (dropout in fragmented assembly) must NOT trigger inactive_genes (K1-null)
+        ctg_wzy_only = np.concatenate((flanks[0].seq, np.frombuffer(g_wzy, dtype=np.uint8), flanks[1].seq))
+        res_missing = serotyper(
+            GenomeAssembly(id=b"asm_missing", contigs=Sequences.from_records([SeqRecord(b"ctg_0", ctg_wzy_only)]))
+        )
+        assert res_missing is not None
+        assert res_missing.phenotype == b"K1"
+        assert list(res_missing.missing_expected_genes) == [b"KL1_01_wbaP"]
+
+        # 6. Truncated wbaP alongside a second contig-edge PARTIAL wbaP fragment still triggers K1-null
+        partial_wbap_tip = np.frombuffer(g_wbap[:450], dtype=np.uint8).copy()
+        res_trunc_plus_partial = serotyper(
+            GenomeAssembly(
+                id=b"asm_trunc_partial",
+                contigs=Sequences.from_records(
+                    [SeqRecord(b"ctg_0", ctg_trunc), SeqRecord(b"ctg_1", partial_wbap_tip)]
+                ),
+            )
+        )
+        assert res_trunc_plus_partial is not None and res_trunc_plus_partial.phenotype == b"K1-null"
+
+    def test_stage2_completeness_weighting_blocks_superlocus_and_short_locus_fp(self) -> None:
+        def _mutate_wobble(seq: bytes, step: int) -> bytes:
+            buf = bytearray(seq)
+            for pos in range(5, len(buf) - 6, 3 * step):
+                buf[pos] = ord("C") if buf[pos] != ord("C") else ord("T")
+            return bytes(buf)
+
+        g1 = self._make_orf(301, 1200)  # 3,600 bp
+        g2 = self._make_orf(302, 1200)  # 3,600 bp
+        g3 = self._make_orf(303, 1200)  # 3,600 bp
+        g_ins = self._make_orf(304, 370)  # 1,110 bp absent internal cassette
+        intergenic = b"AATTCCGG" * 4  # 32 bp
+
+        # loc_base (~2.1% wobble SNPs, 3 genes): lower raw AS than loc_super on g1..g3, but 3/3 completeness
+        g1_base, g2_base, g3_base = _mutate_wobble(g1, 16), _mutate_wobble(g2, 16), _mutate_wobble(g3, 16)
+        loc_base_bytes = g1_base + intergenic + g2_base + intergenic + g3_base
+
+        # loc_super (100% exact on g1..g3 + 1,110 bp absent internal g_ins, 4 genes -> 3/4 completeness)
+        loc_super_bytes = g1 + intergenic + g2 + intergenic + g_ins + intergenic + g3
+
+        # loc_short (~4.2% wobble SNPs, 2 genes -> higher fractional completeness 1/2 on g1-only dropout)
+        g1_short, g3_short = _mutate_wobble(g1, 8), _mutate_wobble(g3, 8)
+        loc_short_bytes = g1_short + intergenic + g3_short
+
+        gbk_bytes = (
+            f"LOCUS       LOCBASE                 {len(loc_base_bytes)} bp    DNA     linear   BCT 01-JAN-2026\n"
+            "FEATURES             Location/Qualifiers\n"
+            f"     source          1..{len(loc_base_bytes)}\n"
+            '                     /note="locus: loc_base"\n'
+            '                     /note="type: T_base"\n'
+            "     CDS             1..3600\n"
+            '                     /gene="g1"\n'
+            "     CDS             3633..7232\n"
+            '                     /gene="g2"\n'
+            f"     CDS             7265..{len(loc_base_bytes)}\n"
+            '                     /gene="g3"\n'
+            "ORIGIN\n"
+            f"{self._format_gbk_origin(loc_base_bytes)}\n"
+            "//\n"
+            f"LOCUS       LOCSUPER                {len(loc_super_bytes)} bp    DNA     linear   BCT 01-JAN-2026\n"
+            "FEATURES             Location/Qualifiers\n"
+            f"     source          1..{len(loc_super_bytes)}\n"
+            '                     /note="locus: loc_super"\n'
+            '                     /note="type: T_super"\n'
+            "     CDS             1..3600\n"
+            '                     /gene="g1"\n'
+            "     CDS             3633..7232\n"
+            '                     /gene="g2"\n'
+            "     CDS             7265..8374\n"
+            '                     /gene="g_ins"\n'
+            f"     CDS             8407..{len(loc_super_bytes)}\n"
+            '                     /gene="g3"\n'
+            "ORIGIN\n"
+            f"{self._format_gbk_origin(loc_super_bytes)}\n"
+            "//\n"
+            f"LOCUS       LOCSHORT                {len(loc_short_bytes)} bp    DNA     linear   BCT 01-JAN-2026\n"
+            "FEATURES             Location/Qualifiers\n"
+            f"     source          1..{len(loc_short_bytes)}\n"
+            '                     /note="locus: loc_short"\n'
+            '                     /note="type: T_short"\n'
+            "     CDS             1..3600\n"
+            '                     /gene="g1"\n'
+            f"     CDS             3633..{len(loc_short_bytes)}\n"
+            '                     /gene="g3"\n'
+            "ORIGIN\n"
+            f"{self._format_gbk_origin(loc_short_bytes)}\n"
+            "//\n"
+        ).encode()
+
+        toml_bytes = (
+            b'name = "Stage2 Gate DB"\n'
+            b'keyword = "db_s2"\n'
+            b'genbank = "db_s2.gbk"\n'
+            b'organism = "org_0"\n'
+            b"taxon = 1\n"
+            b'antigen = "ag_0"\n'
+            b'pathway = "pw_0"\n'
+            b'version = "1.0.0"\n'
+            b"id_threshold = 80.0\n"
+            b'doi = ["10.0000/0"]\n'
+            b'owner = "owner_0"\n'
+            b'repo = "repo_0"\n'
+            b'branch = "main"\n'
+            b'[contact]\nCurator = "curator@example.org"\n'
+        )
+
+        db = Database.from_bytes(gbk_bytes, toml_bytes)
+        serotyper = Serotyper(db, threads=1)
+        flanks = SequenceGenerator(gc=0.5, seed=91).generate([2_500, 2_500], prefix=b"flk")
+
+        # 1. Complete 3-gene query (max_cand_completeness == 1.0 >= 0.75): loc_base (3/3) beats loc_super (3/4)
+        query_complete = g1 + intergenic + g2 + intergenic + g3
+        ctg_complete = np.concatenate((flanks[0].seq, np.frombuffer(query_complete, dtype=np.uint8), flanks[1].seq))
+        res_complete = serotyper(
+            GenomeAssembly(id=b"asm_complete", contigs=Sequences.from_records([SeqRecord(b"ctg_0", ctg_complete)]))
+        )
+        assert res_complete is not None
+        assert res_complete.best_locus_name == b"loc_base"
+        assert res_complete.best_locus_completeness == 1.0
+        assert res_complete.typeable is True
+
+        # 2. Depleted g1-only query (max_cand_completeness == 0.5 < 0.75): unweighted AS blocks loc_short FP
+        ctg_depleted = np.concatenate((flanks[0].seq, np.frombuffer(g1, dtype=np.uint8), flanks[1].seq))
+        res_depleted = serotyper(
+            GenomeAssembly(id=b"asm_depleted", contigs=Sequences.from_records([SeqRecord(b"ctg_0", ctg_depleted)]))
+        )
+        assert res_depleted is not None
+        assert res_depleted.best_locus_name != b"loc_short"
+        assert res_depleted.typeable is False
+
 
 class TestSerotypingReportingProperties:
     r"""Property-based invariants for `SerotypingResult.problems`, `KaptiveRow`, and `kaptive convert` streams."""
@@ -1339,3 +1514,60 @@ class TestSerotypingReportingProperties:
             LocusCrossValidator(strict=True).verify_fold(fold, id_threshold=82.5)
 
         LocusCrossValidator(allowlist=(("loc_*", ("loc_*",)),), strict=True).verify_fold(fold, id_threshold=82.5)
+
+    def test_orthogonal_below_id_threshold_and_discrepancy_formatting(self) -> None:
+        base_res = self._make_synthetic_result(
+            gene_indices=np.array([0, 1, 2, 3], dtype=np.int32),
+            is_inside=np.array([True, True, True, True], dtype=bool),
+            is_expected=np.array([True, True, True, True], dtype=bool),
+            is_extra=np.array([False, False, False, False], dtype=bool),
+            states=np.array(
+                [
+                    GeneState.NORMAL.value,
+                    GeneState.TRUNCATED.value,
+                    GeneState.PARTIAL.value,
+                    GeneState.NOVEL.value,
+                ],
+                dtype=np.int8,
+            ),
+            coverages=np.array([100.0, 45.77, 60.0, 98.0], dtype=np.float32),
+            gene_ids=np.array([b"g_0", b"g_1", b"g_2", b"g_3"], dtype=np.bytes_),
+            expected_positions=np.array([1, 2, 3, 4], dtype=np.int32),
+            expected_total=4,
+            completeness=1.0,
+        )
+        res_1pc = dataclasses.replace(
+            base_res,
+            id_threshold=82.5,
+            protein_identities=np.array([99.0, 72.0, 75.0, 78.0], dtype=np.float32),
+            length_discrepancy=-11.0,
+        )
+        row_1pc = KaptiveRow.from_result(res_1pc)
+        assert row_1pc.Length_discrepancy == b"-11 bp"
+        assert row_1pc.Problems == b"*!"
+        assert row_1pc.Expected_genes_in_locus_details == (
+            b"g_0,99.00%,100.00%;"
+            b"g_1,72.00%,45.77%,truncated,below_id_threshold;"
+            b"g_2,75.00%,60.00%,partial,below_id_threshold;"
+            b"g_3,78.00%,98.00%,below_id_threshold"
+        )
+        assert row_1pc.Truncated_genes_details == b"g_1,72.00%,45.77%,truncated,below_id_threshold"
+
+        rt = SerotypingResult.from_dict(res_1pc.to_dict())
+        assert rt.id_threshold == 82.5
+
+        pieces_2 = LocusPieces(
+            ctg_indices=np.array([0, 1], dtype=np.uint32),
+            starts=np.array([0, 0], dtype=np.int32),
+            ends=np.array([600, 600], dtype=np.int32),
+            strands=np.array([1, 1], dtype=np.int8),
+        )
+        res_2pc = dataclasses.replace(
+            res_1pc,
+            locus_pieces=pieces_2,
+            length_discrepancy=float("nan"),
+            best_locus_completeness=0.8,
+        )
+        row_2pc = KaptiveRow.from_result(res_2pc)
+        assert row_2pc.Problems == b"?2-*!"
+        assert row_2pc.Length_discrepancy == b"n/a"
