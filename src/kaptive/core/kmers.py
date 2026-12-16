@@ -1,8 +1,7 @@
-r"""K-mer indexing, FracMinHash, Randstrobe sketch construction, and alignment seed management.
+r"""Randstrobe sketch construction and alignment seed management.
 
-This module provides sequence sketch indices ([`FracMinHashIndex`][kaptive.core.kmers.FracMinHashIndex],
-[`RandstrobeIndex`][kaptive.core.kmers.RandstrobeIndex]), alignment seed batch containers
-([`Seeds`][kaptive.core.kmers.Seeds]), and Numba JIT parallel search kernels.
+This module provides sequence sketch indices ([`RandstrobeIndex`][kaptive.core.kmers.RandstrobeIndex]),
+alignment seed batch containers ([`Seeds`][kaptive.core.kmers.Seeds]), and Numba JIT parallel search kernels.
 """
 
 from __future__ import annotations
@@ -10,25 +9,16 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cache
-from typing import Any, NamedTuple, Self
+from typing import NamedTuple, Self, overload
 
 import numpy as np
 import numpy.typing as npt
-from numba import njit, prange
 
-from kaptive.core.collections import BatchedContainer
-from kaptive.core.interval import Intervals
+from kaptive.core._numba import njit, prange
+from kaptive.core.collections import BatchIndex, RecordContainer, ScalarIndex
 from kaptive.core.seq import Sequences
 
 # Constants ------------------------------------------------------------------------------------------------------------
-MINHASH_DTYPE = np.dtype(
-    [
-        ("hash", np.uint64),
-        ("seq_idx", np.uint32),
-        ("pos1", np.uint32),
-    ]
-)
-
 RANDSTROBE_DTYPE = np.dtype(
     [
         ("hash", np.uint64),
@@ -57,7 +47,7 @@ class Seed(NamedTuple):
 
 
 @dataclass(frozen=True, slots=True)
-class Seeds(BatchedContainer[Seed, "Seeds"]):
+class Seeds(RecordContainer[Seed]):
     r"""Structure-of-Arrays (SoA) batch container for alignment seeds.
 
     Stores query indices, target indices, scores, and diagonal offsets as 1D NumPy arrays.
@@ -82,7 +72,13 @@ class Seeds(BatchedContainer[Seed, "Seeds"]):
         """
         return len(self.query_indices)
 
-    def __getitem__(self, item: Any) -> Seed | Seeds:
+    @overload
+    def __getitem__(self, item: ScalarIndex) -> Seed: ...
+
+    @overload
+    def __getitem__(self, item: BatchIndex) -> Seeds: ...
+
+    def __getitem__(self, item: ScalarIndex | BatchIndex) -> Seed | Seeds:
         r"""Access seeds by integer index, slice, or boolean/integer NumPy array.
 
         Args:
@@ -108,10 +104,14 @@ class Seeds(BatchedContainer[Seed, "Seeds"]):
             )
 
         if isinstance(item, slice):
-            indices = np.arange(len(self))[item]
-        else:
-            item_arr = np.asarray(item)
-            indices = np.nonzero(item_arr)[0] if item_arr.dtype.kind == "b" else item_arr
+            return Seeds(
+                self.query_indices[item],
+                self.target_indices[item],
+                self.scores[item],
+                self.offsets[item],
+            )
+        item_arr = np.asarray(item)
+        indices = np.nonzero(item_arr)[0] if item_arr.dtype.kind == "b" else item_arr
 
         return Seeds(
             self.query_indices[indices],
@@ -121,7 +121,7 @@ class Seeds(BatchedContainer[Seed, "Seeds"]):
         )
 
     @classmethod
-    def concat(cls, batches: Iterable[Self]) -> Self:  # type: ignore
+    def concat(cls, batches: Iterable[Self]) -> Self:
         r"""Concatenate multiple [`Seeds`][kaptive.core.kmers.Seeds] collections into a single batch.
 
         Args:
@@ -132,7 +132,7 @@ class Seeds(BatchedContainer[Seed, "Seeds"]):
         """
         batches_list = list(batches)
         if not batches_list:
-            return cls.empty()  # type: ignore
+            return cls.empty()
         return cls(
             np.concatenate([b.query_indices for b in batches_list]),
             np.concatenate([b.target_indices for b in batches_list]),
@@ -141,7 +141,7 @@ class Seeds(BatchedContainer[Seed, "Seeds"]):
         )
 
     @classmethod
-    def empty(cls) -> Seeds:
+    def empty(cls) -> Self:
         r"""Create an empty [`Seeds`][kaptive.core.kmers.Seeds] collection.
 
         Returns:
@@ -170,124 +170,30 @@ class Seeds(BatchedContainer[Seed, "Seeds"]):
             self.offsets[mask],
         )
 
-    def to_intervals(self, query_lengths: npt.NDArray[np.int32]) -> Intervals:
-        r"""Convert seeds into target coordinates [`Intervals`][kaptive.core.interval.Intervals].
-
-        Args:
-            query_lengths (npt.NDArray[np.int32]): Query sequence lengths array.
-
-        Returns:
-            Intervals: Spatial [`Intervals`][kaptive.core.interval.Intervals] collection on target sequences.
-        """
-        t_starts = -self.offsets
-        q_lens = query_lengths[self.query_indices]
-        t_ends = t_starts + q_lens
-
-        return Intervals(
-            starts=t_starts,
-            ends=t_ends,
-            strands=np.ones(len(self), dtype=np.int8),
-            original_indices=np.arange(len(self), dtype=np.int32),
-        )
-
-    def cull_overlaps(
-        self,
-        query_lengths: npt.NDArray[np.int32],
-        max_overlap_fraction: float = 0.1,
-        priority_mask: npt.NDArray[np.bool_] | None = None,
-    ) -> Seeds:
-        r"""Greedily cull seeds that overlap significantly on the target sequence.
-
-        Args:
-            query_lengths (npt.NDArray[np.int32]): Query sequence lengths array.
-            max_overlap_fraction (float): Maximum allowable overlap fraction. Defaults to 0.1.
-            priority_mask (npt.NDArray[np.bool_] | None): Optional boolean mask for priority score boost.
-
-        Returns:
-            Seeds: Filtered, non-overlapping [`Seeds`][kaptive.core.kmers.Seeds] collection.
-        """
-        n = len(self)
-        if n == 0:
-            return self
-
-        # Sort order: priority_mask (True first), then scores (descending)
-        if priority_mask is None:
-            priority_mask = np.zeros(n, dtype=np.bool_)
-
-        order = np.lexsort((-self.scores, ~priority_mask)).astype(np.int32)
-
-        # We pass target_indices as the 'names' array to only cull overlaps on the same contig
-        intervals = self.to_intervals(query_lengths)
-        kept_mask = intervals.cull_overlaps(
-            order=order,
-            max_overlap_fraction=max_overlap_fraction,
-            group_by=self.target_indices.astype(np.int32),
-        )
-        return self.filter(kept_mask)
-
-    def top_hits(self, min_score: int = 1) -> Seeds:
-        r"""Reduce the batch to only the highest-scoring seed for each query.
-
-        Args:
-            min_score (int): Minimum match score threshold. Defaults to 1.
-
-        Returns:
-            Seeds: Filtered [`Seeds`][kaptive.core.kmers.Seeds] collection containing top hit per query.
-        """
-        if len(self) == 0:
-            return self
-
-        # np.lexsort prioritizes the last array.
-        # Primary key: query_indices (ascending). Secondary: scores (descending via ~)
-        order = np.lexsort((~self.scores, self.query_indices))
-
-        # Find the first occurrence of each query (which corresponds to its highest score)
-        _, unique_idx = np.unique(self.query_indices[order], return_index=True)
-
-        # Map back to the original array indices and sort to preserve the original query order
-        best_idx = order[unique_idx]
-        best_idx.sort()
-
-        best_batch = Seeds(
-            self.query_indices[best_idx],
-            self.target_indices[best_idx],
-            self.scores[best_idx],
-            self.offsets[best_idx],
-        )
-
-        if min_score > 0:
-            return best_batch.filter(best_batch.scores >= min_score)
-
-        return best_batch
-
-    def extract_sequences(self, queries: Sequences, targets: Sequences) -> tuple[Sequences, Sequences]:
-        r"""Extract parallel batches of query and target sequences mapped by this seed batch.
-
-        Args:
-            queries (Sequences): Source collection of query sequences.
-            targets (Sequences): Source collection of target sequences.
-
-        Returns:
-            tuple[Sequences, Sequences]: Paired query and target sequence collections.
-        """
-        return queries[self.query_indices], targets[self.target_indices]  # type: ignore
-
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class BaseKmerIndex:
-    r"""Abstract base class for high-performance k-mer based sequence indices using Array of Structs (AoS).
+class RandstrobeIndex:
+    r"""Specialized index for fast amino-acid sequence comparisons using syncmer-linked randstrobes.
 
     Attributes:
         records (npt.NDArray): Structured NumPy array holding index records.
-        n_seqs (int): Total number of indexed sequences.
-        is_sorted (bool): True if records are sorted by hash.
-        k (int): K-mer length parameter.
+        n_seqs (int): Total number of indexed sequences. Defaults to 0.
+        is_sorted (bool): True if records are sorted by hash. Defaults to False.
+        k (int): K-mer length parameter. Defaults to 10.
+        s (int): Sub-k-mer size for open syncmer evaluation. Defaults to 5.
+        w_min (int): Minimum syncmer offset window bound. Defaults to 1.
+        w_max (int): Maximum syncmer offset window bound. Defaults to 5.
+        lut (npt.NDArray[np.uint8] | None): Optional amino acid lookup table.
     """
 
     records: npt.NDArray
     n_seqs: int = 0
     is_sorted: bool = False
     k: int = 10
+    s: int = 5
+    w_min: int = 1
+    w_max: int = 5
+    lut: npt.NDArray[np.uint8] | None = None
 
     def __len__(self) -> int:
         r"""Return the number of records in the index.
@@ -296,257 +202,6 @@ class BaseKmerIndex:
             int: Record count.
         """
         return len(self.records)
-
-    @classmethod
-    def empty(cls) -> BaseKmerIndex:
-        r"""Create an empty BaseKmerIndex.
-
-        Raises:
-            NotImplementedError: Must be implemented by subclasses.
-        """
-        raise NotImplementedError
-
-    @classmethod
-    def build(cls, batch: Sequences, **kwargs: Any) -> BaseKmerIndex:
-        r"""Build a k-mer index from a sequence collection.
-
-        Args:
-            batch (Sequences): Sequence collection to index.
-            **kwargs (Any): Subclass-specific options.
-
-        Raises:
-            NotImplementedError: Must be implemented by subclasses.
-        """
-        raise NotImplementedError
-
-    def _build_queries(self, queries: Sequences) -> BaseKmerIndex:
-        r"""Build query index with matching parameters.
-
-        Args:
-            queries (Sequences): Query sequence collection.
-
-        Raises:
-            NotImplementedError: Must be implemented by subclasses.
-        """
-        raise NotImplementedError
-
-    def _prep_queries(self, queries: BaseKmerIndex | Sequences) -> BaseKmerIndex:
-        r"""Prepare and validate query index against target index state.
-
-        Args:
-            queries (BaseKmerIndex | Sequences): Input query index or raw sequences.
-
-        Returns:
-            BaseKmerIndex: Compiled query index.
-
-        Raises:
-            ValueError: If target index is unsorted or query index is sorted.
-        """
-        if not self.is_sorted:
-            raise ValueError("Target index must be sorted by hash for binary search. Build it with sort_by_hash=True.")
-
-        if isinstance(queries, Sequences):
-            queries = self._build_queries(queries)
-
-        if queries.is_sorted:
-            raise ValueError("Query index must NOT be sorted by hash. Build it with sort_by_hash=False.")
-
-        return queries
-
-    def top_hits(self, queries: BaseKmerIndex | Sequences, min_score: int = 1) -> Seeds:
-        r"""Find the single best-matching target sequence for each query sequence.
-
-        Args:
-            queries (BaseKmerIndex | Sequences): Query sequence index or raw sequences.
-            min_score (int): Minimum match score threshold. Defaults to 1.
-
-        Returns:
-            Seeds: Matched [`Seeds`][kaptive.core.kmers.Seeds] collection.
-        """
-        if len(queries) == 0 or len(self) == 0:
-            return Seeds.empty()
-
-        queries_idx = self._prep_queries(queries)
-        q_offsets = _compute_query_offsets(queries_idx.records, queries_idx.n_seqs)
-
-        seeds = Seeds(
-            *_intersect_top_hit_kernel(queries_idx.records, q_offsets, queries_idx.n_seqs, self.records, self.n_seqs)
-        )
-
-        if min_score > 0:
-            return seeds.filter(seeds.scores >= min_score)
-
-        return seeds
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class FracMinHashIndex(BaseKmerIndex):
-    r"""Specialized index for fast nucleotide sequence comparisons using FracMinHash.
-
-    Attributes:
-        scaled (int): FracMinHash scale factor (e.g. 100).
-        canonical (bool): True if canonical k-mers (min of fwd/rev) are hashed.
-        bits_per_char (int): Alphabet bits per character (2 for DNA).
-        lut (npt.NDArray[np.uint8] | None): Alphabet character lookup table.
-    """
-
-    scaled: int = 100
-    canonical: bool = True
-    bits_per_char: int = 2
-    lut: npt.NDArray[np.uint8] | None = None
-
-    @classmethod
-    def empty(cls) -> FracMinHashIndex:
-        r"""Create an empty FracMinHashIndex.
-
-        Returns:
-            FracMinHashIndex: Empty index instance.
-        """
-        return cls(
-            records=np.empty(0, dtype=MINHASH_DTYPE),
-            n_seqs=0,
-            is_sorted=False,
-            k=21,
-            scaled=100,
-            canonical=True,
-            bits_per_char=2,
-            lut=None,
-        )
-
-    @classmethod
-    def build(
-        cls,
-        batch: Sequences,
-        k: int = 21,
-        scaled: int = 100,
-        canonical: bool = True,
-        seed: int = 42,
-        sort_by_hash: bool = False,
-        lut: npt.NDArray[np.uint8] | None = None,
-        bits_per_char: int = 2,
-        **kwargs: Any,
-    ) -> FracMinHashIndex:
-        r"""Build a FracMinHashIndex from nucleotide sequence batch.
-
-        Args:
-            batch (Sequences): Input sequence collection.
-            k (int): K-mer length. Defaults to 21.
-            scaled (int): Sampling scale factor. Defaults to 100.
-            canonical (bool): True if using canonical k-mers. Defaults to True.
-            seed (int): Seed for hashing. Defaults to 42.
-            sort_by_hash (bool): True to sort output records by hash. Defaults to False.
-            lut (npt.NDArray[np.uint8] | None): Optional DNA lookup table.
-            bits_per_char (int): Bits per character (2 for DNA).
-            **kwargs (Any): Additional parameters.
-
-        Returns:
-            FracMinHashIndex: Built [`FracMinHashIndex`][kaptive.core.kmers.FracMinHashIndex] instance.
-        """
-        if len(batch) == 0:
-            return cls.empty()
-
-        n_seqs = len(batch)
-        kernel_lut = lut if lut is not None else _dna_lut()
-
-        # Pass 1: Count fracminhashes per sequence to allocate exact memory footprint
-        counts = _count_fracminhash_kernel(
-            batch.seqs, batch.offsets, batch.lengths, kernel_lut, k, scaled, canonical, bits_per_char
-        )
-
-        if (total_hashes := np.sum(counts)) == 0:
-            return cls.empty()
-
-        # Generate exact write offsets via cumulative sum
-        out_offsets = np.empty(n_seqs, dtype=np.uint32)
-        current_offset = 0
-        for i in range(n_seqs):
-            out_offsets[i] = current_offset
-            current_offset += counts[i]
-
-        out_records = np.empty(total_hashes, dtype=MINHASH_DTYPE)
-
-        # Pass 2: Populate the fracminhashes in parallel
-        _populate_fracminhash_kernel(
-            batch.seqs,
-            batch.offsets,
-            batch.lengths,
-            kernel_lut,
-            k,
-            scaled,
-            canonical,
-            bits_per_char,
-            out_offsets,
-            out_records,
-        )
-
-        if sort_by_hash:
-            out_records = _radix_sort_records(out_records)
-
-        return cls(
-            records=out_records,
-            n_seqs=n_seqs,
-            is_sorted=sort_by_hash,
-            k=k,
-            scaled=scaled,
-            canonical=canonical,
-            bits_per_char=bits_per_char,
-            lut=lut,
-        )
-
-    def _build_queries(self, queries: Sequences) -> FracMinHashIndex:
-        r"""Build query FracMinHashIndex from sequences matching current settings.
-
-        Args:
-            queries (Sequences): Input query sequences.
-
-        Returns:
-            FracMinHashIndex: Unsorted query index.
-        """
-        return self.build(
-            queries,
-            k=self.k,
-            scaled=self.scaled,
-            canonical=self.canonical,
-            sort_by_hash=False,
-            lut=self.lut,
-            bits_per_char=self.bits_per_char,
-        )
-
-    def to_sorted(self) -> FracMinHashIndex:
-        r"""Return a new FracMinHashIndex with records sorted by hash.
-
-        Returns:
-            FracMinHashIndex: Sorted [`FracMinHashIndex`][kaptive.core.kmers.FracMinHashIndex].
-        """
-        if self.is_sorted:
-            return self
-        return self.__class__(
-            records=_radix_sort_records(self.records),
-            n_seqs=self.n_seqs,
-            is_sorted=True,
-            k=self.k,
-            scaled=self.scaled,
-            canonical=self.canonical,
-            bits_per_char=self.bits_per_char,
-            lut=self.lut,
-        )
-
-
-@dataclass(frozen=True, slots=True, kw_only=True)
-class RandstrobeIndex(BaseKmerIndex):
-    r"""Specialized index for fast amino-acid sequence comparisons using syncmer-linked randstrobes.
-
-    Attributes:
-        s (int): Sub-k-mer size for open syncmer evaluation. Defaults to 5.
-        w_min (int): Minimum syncmer offset window bound. Defaults to 1.
-        w_max (int): Maximum syncmer offset window bound. Defaults to 5.
-        lut (npt.NDArray[np.uint8] | None): Optional amino acid lookup table.
-    """
-
-    s: int = 5
-    w_min: int = 1
-    w_max: int = 5
-    lut: npt.NDArray[np.uint8] | None = None
 
     @classmethod
     def empty(cls) -> RandstrobeIndex:
@@ -574,11 +229,8 @@ class RandstrobeIndex(BaseKmerIndex):
         s: int = 5,
         w_min: int = 1,
         w_max: int = 5,
-        canonical: bool = True,
-        seed: int = 42,
         sort_by_hash: bool = False,
         lut: npt.NDArray[np.uint8] | None = None,
-        **kwargs: Any,
     ) -> RandstrobeIndex:
         r"""Build a RandstrobeIndex from sequence batch.
 
@@ -588,11 +240,8 @@ class RandstrobeIndex(BaseKmerIndex):
             s (int): Sub-k-mer size. Defaults to 5.
             w_min (int): Min syncmer window bound. Defaults to 1.
             w_max (int): Max syncmer window bound. Defaults to 5.
-            canonical (bool): Canonical option. Defaults to True.
-            seed (int): Random seed. Defaults to 42.
             sort_by_hash (bool): True to sort records by hash. Defaults to False.
             lut (npt.NDArray[np.uint8] | None): Optional alphabet lookup table.
-            **kwargs (Any): Additional parameters.
 
         Returns:
             RandstrobeIndex: Constructed [`RandstrobeIndex`][kaptive.core.kmers.RandstrobeIndex].
@@ -613,11 +262,9 @@ class RandstrobeIndex(BaseKmerIndex):
             return cls.empty()
 
         # Generate exact write offsets via cumulative sum
-        out_offsets = np.empty(len(counts), dtype=np.uint32)
-        current_offset = 0
-        for i in range(len(counts)):
-            out_offsets[i] = current_offset
-            current_offset += counts[i]
+        out_offsets = np.zeros(len(counts), dtype=np.uint32)
+        if len(counts) > 1:
+            np.cumsum(counts[:-1], dtype=np.uint32, out=out_offsets[1:])
 
         # Pre-allocate output arrays
         out_records = np.empty(total_randstrobes, dtype=RANDSTROBE_DTYPE)
@@ -653,6 +300,36 @@ class RandstrobeIndex(BaseKmerIndex):
         return self.build(
             queries, k=self.k, s=self.s, w_min=self.w_min, w_max=self.w_max, sort_by_hash=False, lut=self.lut
         )
+
+    def top_hits(self, queries: RandstrobeIndex | Sequences, min_score: int = 1) -> Seeds:
+        r"""Find the single best-matching target sequence for each query sequence.
+
+        Args:
+            queries (RandstrobeIndex | Sequences): Query sequence index or raw sequences.
+            min_score (int): Minimum match score threshold. Defaults to 1.
+
+        Returns:
+            Seeds: Matched [`Seeds`][kaptive.core.kmers.Seeds] collection.
+
+        Raises:
+            ValueError: If target index is unsorted or query index is sorted.
+        """
+        if len(queries) == 0 or len(self) == 0:
+            return Seeds.empty()
+        if not self.is_sorted:
+            raise ValueError("Target index must be sorted by hash for binary search. Build it with sort_by_hash=True.")
+
+        queries_idx = self._build_queries(queries) if isinstance(queries, Sequences) else queries
+        if queries_idx.is_sorted:
+            raise ValueError("Query index must NOT be sorted by hash. Build it with sort_by_hash=False.")
+
+        q_offsets = _compute_query_offsets(queries_idx.records, queries_idx.n_seqs)
+        seeds = Seeds(
+            *_intersect_top_hit_kernel(queries_idx.records, q_offsets, queries_idx.n_seqs, self.records, self.n_seqs)
+        )
+        if min_score > 0:
+            return seeds.filter(seeds.scores >= min_score)
+        return seeds
 
 
 # Functions ------------------------------------------------------------------------------------------------------------
@@ -690,68 +367,6 @@ def _mmseqs12_lut(fill_value: int = 12) -> npt.NDArray[np.uint8]:
     }
     # Map unknowns (e.g. X) to 12
     lut = np.full(256, fill_value, dtype=np.uint8)
-    for source_byte, target_int in mapping.items():
-        lut[source_byte[0]] = target_int
-        lut[source_byte.lower()[0]] = target_int
-    lut.flags.writeable = False
-    return lut
-
-
-@cache
-def _dna_lut(fill_value: int = 4) -> npt.NDArray[np.uint8]:
-    r"""Generate a 256-byte array for O(1) DNA alphabet mapping.
-
-    Args:
-        fill_value (int): Default integer index for non-ACGT characters. Defaults to 4.
-
-    Returns:
-        npt.NDArray[np.uint8]: Read-only 256-element byte lookup table array.
-    """
-    lut = np.full(256, fill_value, dtype=np.uint8)
-    mapping = {b"A": 0, b"C": 1, b"T": 2, b"G": 3}
-    for source_byte, target_int in mapping.items():
-        lut[source_byte[0]] = target_int
-        lut[source_byte.lower()[0]] = target_int
-    lut.flags.writeable = False
-    return lut
-
-
-@cache
-def _aa_lut(fill_value: int = 22) -> npt.NDArray[np.uint8]:
-    r"""Generate a 256-byte array for O(1) Amino Acid alphabet mapping.
-
-    Args:
-        fill_value (int): Default integer index for non-standard characters. Defaults to 22.
-
-    Returns:
-        npt.NDArray[np.uint8]: Read-only 256-element byte lookup table array.
-    """
-    lut = np.full(256, fill_value, dtype=np.uint8)
-    # 20 standard AAs + U (Selenocysteine) + O (Pyrrolysine) = 22 valid chars
-    mapping = {
-        b"A": 0,
-        b"C": 1,
-        b"D": 2,
-        b"E": 3,
-        b"F": 4,
-        b"G": 5,
-        b"H": 6,
-        b"I": 7,
-        b"K": 8,
-        b"L": 9,
-        b"M": 10,
-        b"N": 11,
-        b"P": 12,
-        b"Q": 13,
-        b"R": 14,
-        b"S": 15,
-        b"T": 16,
-        b"V": 17,
-        b"W": 18,
-        b"Y": 19,
-        b"U": 20,
-        b"O": 21,
-    }
     for source_byte, target_int in mapping.items():
         lut[source_byte[0]] = target_int
         lut[source_byte.lower()[0]] = target_int
@@ -820,180 +435,6 @@ def _radix_sort_records(records: npt.NDArray) -> npt.NDArray:
 
 
 @njit(parallel=True, cache=True, nogil=True)
-def _count_fracminhash_kernel(
-    seqs: npt.NDArray[np.uint8],
-    offsets: npt.NDArray[np.int32],
-    lengths: npt.NDArray[np.int32],
-    lut: npt.NDArray[np.uint8],
-    k: int,
-    scaled: int,
-    canonical: bool,
-    bits_per_char: int,
-) -> npt.NDArray[np.uint32]:
-    r"""Count FracMinHash occurrences per sequence in parallel.
-
-    Args:
-        seqs (npt.NDArray[np.uint8]): Concatenated sequence bytes.
-        offsets (npt.NDArray[np.int32]): Sequence start offsets.
-        lengths (npt.NDArray[np.int32]): Sequence lengths.
-        lut (npt.NDArray[np.uint8]): Alphabet character mapping table.
-        k (int): K-mer length.
-        scaled (int): Sampling scale factor.
-        canonical (bool): True if computing canonical hashes.
-        bits_per_char (int): Alphabet bits per character.
-
-    Returns:
-        npt.NDArray[np.uint32]: 1D array of FracMinHash counts per sequence.
-    """
-    n_seqs = len(offsets)
-    counts = np.zeros(n_seqs, dtype=np.uint32)
-    mask = (np.uint64(1) << np.uint64(bits_per_char * k)) - np.uint64(1)
-    max_val = np.uint64(1) << np.uint64(bits_per_char)
-    threshold = ~np.uint64(0) // np.uint64(scaled)
-
-    for idx in prange(n_seqs):  # type: ignore
-        seq_len = lengths[idx]
-        if seq_len < k:
-            continue
-
-        seq_start = offsets[idx]
-        k_val_fwd = np.uint64(0)
-        k_val_rev = np.uint64(0)
-        valid_len = 0
-        n_hashes = 0
-
-        for j in range(seq_len):
-            char = seqs[seq_start + j]
-            val = np.uint64(lut[char])
-
-            if val < max_val:
-                k_val_fwd = ((k_val_fwd << np.uint64(bits_per_char)) & mask) | val
-                valid_len += 1
-
-                if canonical:
-                    comp = val ^ np.uint64(2)
-                    k_val_rev = (k_val_rev >> np.uint64(bits_per_char)) | (comp << np.uint64(bits_per_char * (k - 1)))
-
-                if valid_len >= k:
-                    if canonical:
-                        h_val = min(k_val_fwd, k_val_rev)
-                    else:
-                        h_val = k_val_fwd
-
-                    h = _splitmix64(h_val)
-                    if h <= threshold:
-                        n_hashes += 1
-            else:
-                valid_len = 0
-                k_val_fwd = np.uint64(0)
-                k_val_rev = np.uint64(0)
-
-        counts[idx] = n_hashes
-    return counts
-
-
-@njit(parallel=True, cache=True, nogil=True)
-def _populate_fracminhash_kernel(
-    seqs: npt.NDArray[np.uint8],
-    offsets: npt.NDArray[np.int32],
-    lengths: npt.NDArray[np.int32],
-    lut: npt.NDArray[np.uint8],
-    k: int,
-    scaled: int,
-    canonical: bool,
-    bits_per_char: int,
-    out_offsets: npt.NDArray[np.uint32],
-    out_records: npt.NDArray,
-) -> None:
-    r"""Populate FracMinHash records array in parallel.
-
-    Args:
-        seqs (npt.NDArray[np.uint8]): Concatenated sequence bytes.
-        offsets (npt.NDArray[np.int32]): Sequence start offsets.
-        lengths (npt.NDArray[np.int32]): Sequence lengths.
-        lut (npt.NDArray[np.uint8]): Alphabet mapping table.
-        k (int): K-mer length.
-        scaled (int): Sampling scale factor.
-        canonical (bool): True if computing canonical hashes.
-        bits_per_char (int): Alphabet bits per character.
-        out_offsets (npt.NDArray[np.uint32]): Output array write offsets.
-        out_records (npt.NDArray): Output records array to populate.
-    """
-    n_seqs = len(offsets)
-    mask = (np.uint64(1) << np.uint64(bits_per_char * k)) - np.uint64(1)
-    max_val = np.uint64(1) << np.uint64(bits_per_char)
-    threshold = ~np.uint64(0) // np.uint64(scaled)
-
-    for idx in prange(n_seqs):  # type: ignore
-        seq_len = lengths[idx]
-        if seq_len < k:
-            continue
-
-        seq_start = offsets[idx]
-        out_s = out_offsets[idx]
-
-        k_val_fwd = np.uint64(0)
-        k_val_rev = np.uint64(0)
-        valid_len = 0
-        written = 0
-
-        for j in range(seq_len):
-            char = seqs[seq_start + j]
-            val = np.uint64(lut[char])
-
-            if val < max_val:
-                k_val_fwd = ((k_val_fwd << np.uint64(bits_per_char)) & mask) | val
-                valid_len += 1
-
-                if canonical:
-                    comp = val ^ np.uint64(2)
-                    k_val_rev = (k_val_rev >> np.uint64(bits_per_char)) | (comp << np.uint64(bits_per_char * (k - 1)))
-
-                if valid_len >= k:
-                    pos = j - k + 1
-                    if canonical:
-                        h_val = min(k_val_fwd, k_val_rev)
-                    else:
-                        h_val = k_val_fwd
-
-                    h = _splitmix64(h_val)
-                    if h <= threshold:
-                        out_records[out_s + written]["hash"] = h
-                        out_records[out_s + written]["seq_idx"] = idx
-                        out_records[out_s + written]["pos1"] = pos
-                        written += 1
-            else:
-                valid_len = 0
-                k_val_fwd = np.uint64(0)
-                k_val_rev = np.uint64(0)
-
-
-@njit(parallel=True, cache=True, nogil=True)
-def _pack_kernel(
-    read_offsets: npt.NDArray[np.uint32],
-    write_offsets: npt.NDArray[np.uint32],
-    counts: npt.NDArray[np.uint32],
-    in_records: npt.NDArray,
-    out_records: npt.NDArray,
-) -> None:
-    r"""Pack contiguous record segments into output buffer in parallel.
-
-    Args:
-        read_offsets (npt.NDArray[np.uint32]): Read source offsets array.
-        write_offsets (npt.NDArray[np.uint32]): Write destination offsets array.
-        counts (npt.NDArray[np.uint32]): Item counts array.
-        in_records (npt.NDArray): Input records array.
-        out_records (npt.NDArray): Output records array.
-    """
-    for idx in prange(len(counts)):  # type: ignore
-        c = counts[idx]
-        if c > 0:
-            r = read_offsets[idx]
-            w = write_offsets[idx]
-            out_records[w : w + c] = in_records[r : r + c]
-
-
-@njit(parallel=True, cache=True, nogil=True)
 def _count_randstrobes_kernel(
     seqs: npt.NDArray[np.uint8],
     offsets: npt.NDArray[np.int32],
@@ -1020,7 +461,7 @@ def _count_randstrobes_kernel(
     n_seqs = len(offsets)
     counts = np.zeros(n_seqs, dtype=np.uint32)
 
-    for idx in prange(n_seqs):  # type: ignore
+    for idx in prange(n_seqs):
         seq_len = lengths[idx]
         if seq_len < k:
             continue
@@ -1085,7 +526,7 @@ def _populate_randstrobes_kernel(
     """
     n_seqs = len(offsets)
 
-    for idx in prange(n_seqs):  # type: ignore
+    for idx in prange(n_seqs):
         seq_len = lengths[idx]
         if seq_len < k:
             continue
@@ -1254,7 +695,7 @@ def _intersect_top_hit_kernel(
     max_s = np.zeros(num_queries, dtype=np.uint32)
     offsets = np.zeros(num_queries, dtype=np.int32)
 
-    for q_idx in prange(num_queries):  # type: ignore
+    for q_idx in prange(num_queries):
         start, end = q_offsets[q_idx], q_offsets[q_idx + 1]
         if start == end:
             continue

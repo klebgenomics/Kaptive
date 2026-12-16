@@ -12,7 +12,6 @@ Classes:
     Phenotypes: Structure-of-Arrays (SoA) batch container for vectorized phenotype evaluation.
 """
 
-from collections.abc import Iterable
 from dataclasses import dataclass
 from re import compile as re_compile
 from typing import Any, Self
@@ -20,7 +19,7 @@ from typing import Any, Self
 import numpy as np
 import numpy.typing as npt
 
-from kaptive.core.collections import BatchedContainer
+from kaptive.core.collections import freeze_bytes_array
 
 
 # Exceptions and warnings ----------------------------------------------------------------------------------------------
@@ -31,6 +30,12 @@ class DatabaseError(Exception):
     or reference database files fail validation in [`DatabaseMetadata`][kaptive.db.models.DatabaseMetadata],
     [`Database`][kaptive.db.core.Database], or [`DatabaseManager`][kaptive.db.manager.DatabaseManager].
     """
+
+    pass
+
+
+class StaleDatabaseError(DatabaseError):
+    r"""Exception raised when a precompiled `.pkl` database uses an outdated binary schema."""
 
     pass
 
@@ -59,8 +64,6 @@ class DatabaseMetadata:
         repo (str): The name of the database Github repo, e.g. 'KpSC_surface_antigen_loci'.
         branch (str): The branch of the database Github repo, e.g. 'main'.
         contact (dict): The details of the database curators, e.g. {'Kelly Wyres': 'kaptive.typing@gmail.com'}.
-        phenotype_logic (dict): Phenotype logic rules defining required loci and genes.
-        antigenic_units (dict): Antigenic unit mappings.
     """
 
     name: str
@@ -76,9 +79,7 @@ class DatabaseMetadata:
     owner: str
     repo: str
     branch: str
-    contact: dict  # type: ignore
-    phenotype_logic: dict  # type: ignore
-    antigenic_units: dict  # type: ignore
+    contact: dict[str, str]
 
     @property
     def parsed_version(self) -> tuple[int, ...]:
@@ -94,11 +95,10 @@ class DatabaseMetadata:
         return tuple(int(x) for x in pat.findall(str(self.version)))
 
     @classmethod
-    def from_dict(cls, data: dict) -> "DatabaseMetadata":  # type: ignore
+    def from_dict(cls, data: dict[str, Any]) -> Self:
         r"""Instantiates a `DatabaseMetadata` object from a dictionary.
 
-        Validates required fields, casts numeric types, and sets default fallback dictionaries for
-        phenotype logic and antigenic units.
+        Validates required fields and casts numeric types while ignoring raw compilation-only sections.
 
         Args:
             data (dict): Dictionary containing metadata fields (e.g., parsed from JSON or TOML).
@@ -128,8 +128,6 @@ class DatabaseMetadata:
                 repo=data["repo"],
                 branch=data["branch"],
                 contact=data["contact"],
-                phenotype_logic=data.get("phenotype_logic", data.get("logic", {})),
-                antigenic_units=data.get("antigenic_units", data.get("units", {})),
             )
         except KeyError as e:
             raise DatabaseError(f"Metadata is missing required field: {e.args[0]!r}")
@@ -167,12 +165,11 @@ class Phenotype:
 
 
 @dataclass(frozen=True, slots=True)
-class Phenotypes(BatchedContainer[Any, "Phenotypes"]):
+class Phenotypes:
     r"""Structure-of-Arrays (SoA) container for vectorized phenotype evaluation.
 
     Encapsulates boolean matrix masks and priority arrays across a batch of [`Phenotype`][kaptive.db.models.Phenotype]
-    definitions for high-performance vectorized evaluation during serotyping. Inherits from
-    [`BatchedContainer`][kaptive.core.collections.BatchedContainer].
+    definitions for high-performance vectorized evaluation during serotyping.
 
     Attributes:
         ids (npt.NDArray[np.bytes_]): 1D byte string array (e.g. `S32`) of phenotype identifier strings.
@@ -193,6 +190,16 @@ class Phenotypes(BatchedContainer[Any, "Phenotypes"]):
     priorities: npt.NDArray[np.int8]
     as_suffix: npt.NDArray[np.bool_]
 
+    def __post_init__(self) -> None:
+        r"""Freeze backing NumPy arrays and normalize zero-itemsize `ids`."""
+        object.__setattr__(self, "ids", freeze_bytes_array(self.ids))
+        self.locus_masks.flags.writeable = False
+        self.extra_masks.flags.writeable = False
+        self.inactive_masks.flags.writeable = False
+        self.extra_counts.flags.writeable = False
+        self.priorities.flags.writeable = False
+        self.as_suffix.flags.writeable = False
+
     def __len__(self) -> int:
         r"""Returns the number of phenotype records in the container batch.
 
@@ -200,108 +207,3 @@ class Phenotypes(BatchedContainer[Any, "Phenotypes"]):
             int: Number of phenotype records.
         """
         return len(self.ids)
-
-    def __getitem__(self, item: int | slice | npt.NDArray[Any] | list[int]) -> "Any | Phenotypes":
-        r"""Slices or masks the `Phenotypes` container batch along the primary dimension.
-
-        Args:
-            item (int | slice | npt.NDArray | list): Slice object, boolean mask array, or list of indices to select.
-
-        Returns:
-            Any | Phenotypes: A new [`Phenotypes`][kaptive.db.models.Phenotypes] container containing
-                the selected subset of records.
-
-        Raises:
-            NotImplementedError: If a single integer index is provided, as scalar indexing is not supported
-                on SoA containers.
-        """
-        if isinstance(item, (int, np.integer)):
-            raise NotImplementedError("Single item access not implemented for Phenotypes")
-        return Phenotypes(
-            ids=self.ids[item],
-            locus_masks=self.locus_masks[item],
-            extra_masks=self.extra_masks[item],
-            inactive_masks=self.inactive_masks[item],
-            extra_counts=self.extra_counts[item],
-            priorities=self.priorities[item],
-            as_suffix=self.as_suffix[item],
-        )
-
-    @classmethod
-    def empty(cls) -> "Phenotypes":
-        r"""Constructs an empty `Phenotypes` batch container.
-
-        Returns:
-            Phenotypes: An empty [`Phenotypes`][kaptive.db.models.Phenotypes] instance with 0 elements
-                and 2D empty arrays.
-        """
-        return cls(
-            ids=np.empty(0, dtype="S32"),
-            locus_masks=np.empty((0, 0), dtype=bool),
-            extra_masks=np.empty((0, 0), dtype=np.int8),
-            inactive_masks=np.empty((0, 0), dtype=np.int8),
-            extra_counts=np.empty(0, dtype=np.int8),
-            priorities=np.empty(0, dtype=np.int8),
-            as_suffix=np.empty(0, dtype=bool),
-        )
-
-    @classmethod
-    def concat(cls, batches: Iterable[Self]) -> Self:  # type: ignore
-        r"""Concatenates multiple `Phenotypes` batch containers into a single `Phenotypes` instance.
-
-        Args:
-            batches (Iterable[Phenotypes]): An iterable of [`Phenotypes`][kaptive.db.models.Phenotypes]
-                container batches to concatenate.
-
-        Returns:
-            Phenotypes: A single combined [`Phenotypes`][kaptive.db.models.Phenotypes] batch container.
-                Returns an empty container if `batches` is empty.
-        """
-        batches = list(batches)
-        if not batches:
-            return cls.empty()  # type: ignore
-        return cls(
-            ids=np.concatenate([b.ids for b in batches]),
-            locus_masks=np.concatenate([b.locus_masks for b in batches]),
-            extra_masks=np.concatenate([b.extra_masks for b in batches]),
-            inactive_masks=np.concatenate([b.inactive_masks for b in batches]),
-            extra_counts=np.concatenate([b.extra_counts for b in batches]),
-            priorities=np.concatenate([b.priorities for b in batches]),
-            as_suffix=np.concatenate([b.as_suffix for b in batches]),
-        )
-
-    def to_dict(self) -> dict:  # type: ignore
-        r"""Converts the `Phenotypes` container attributes into a dictionary representation.
-
-        Returns:
-            dict: Dictionary mapping attribute names (`ids`, `locus_masks`, `extra_masks`,
-                `inactive_masks`, `priorities`, `as_suffix`) to their stored values/arrays.
-        """
-        return {
-            "ids": np.char.decode(self.ids, "utf-8").tolist(),
-            "locus_masks": self.locus_masks,
-            "extra_masks": self.extra_masks,
-            "inactive_masks": self.inactive_masks,
-            "extra_counts": self.extra_counts,
-            "priorities": self.priorities,
-            "as_suffix": self.as_suffix,
-        }
-
-    @classmethod
-    def from_dict(cls, data: dict) -> "Phenotypes":  # type: ignore
-        r"""Reconstructs a `Phenotypes` batch container from a dictionary of array data.
-
-        Args:
-            data (dict): Dictionary containing array and tuple entries corresponding to `Phenotypes` attributes.
-
-        Returns:
-            Phenotypes: Reconstructed [`Phenotypes`][kaptive.db.models.Phenotypes] container instance.
-        """
-        return cls(  # type: ignore
-            ids=np.array([p.encode("utf-8") for p in data["ids"]], dtype="S32"),
-            locus_masks=np.array(data["locus_masks"], dtype=bool),
-            extra_masks=np.array(data["extra_masks"], dtype=bool),
-            inactive_masks=np.array(data["inactive_masks"], dtype=bool),
-            priorities=np.array(data["priorities"], dtype=np.int8),
-            as_suffix=np.array(data["as_suffix"], dtype=bool),
-        )

@@ -48,10 +48,14 @@ def main() -> None:
 
                 if announcement:
                     # Format however you want it to look in the banner!
-                    html = f'<strong>📢 Latest Update:</strong> <a href="{announcement["url"]}">{announcement["title"]}</a>'
+                    html = (
+                        f'<strong>📢 Latest Update:</strong> <a href="{announcement["url"]}">'
+                        f"{announcement['title']}</a>"
+                    )
 
                     # Write to the file that main.html includes
-                    with open("overrides/announcement.html", "w") as f:
+                    os.makedirs("docs/overrides", exist_ok=True)
+                    with open("docs/overrides/announcement.html", "w", encoding="utf-8") as f:
                         f.write(html)
 
         except Exception as e:

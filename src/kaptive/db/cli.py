@@ -20,6 +20,7 @@ Classes:
 """
 
 import argparse
+from typing import ClassVar
 
 from kaptive.cli import Colors, Command
 
@@ -77,7 +78,7 @@ class List(Command):
         if installed := DatabaseManager.installed():
             print("\n".join(installed))
         else:
-            self.cli.msg("❌ No databases installed")  # type: ignore
+            self.cli.msg("❌ No databases installed")
 
 
 class Available(Command):
@@ -103,10 +104,7 @@ class Available(Command):
         """
         from kaptive.db import DatabaseManager
 
-        if known := DatabaseManager.known():
-            print("\n".join(known))
-        else:
-            self.cli.msg("❌ No available databases found")  # type: ignore
+        print("\n".join(DatabaseManager.known()))
 
 
 class Install(Command):
@@ -119,7 +117,7 @@ class Install(Command):
 
     def setup_arguments(self) -> None:
         r"""Configures argument parser options for the `install` subcommand."""
-        opts = self.parser.add_argument_group("📥 Inputs")  # type: ignore
+        opts = self.parser.add_argument_group("📥 Inputs")
         opts.add_argument("database", help="Database keyword (see: `kaptive db avail`) or 'all'")
 
     def __call__(self, args: argparse.Namespace) -> None:
@@ -136,18 +134,18 @@ class Install(Command):
             [`DatabaseError`][kaptive.db.models.DatabaseError]
         """
         if args.database == "all":
-            self.cli.msg("📥 Installing all known databases concurrently...")  # type: ignore
+            self.cli.msg("📥 Installing all known databases concurrently...")
         else:
-            self.cli.msg(f"📥 Installing database '{args.database}'...")  # type: ignore
+            self.cli.msg(f"📥 Installing database '{args.database}'...")
 
         from kaptive.db import DatabaseManager
 
         DatabaseManager.install(args.database)
 
         if args.database == "all":
-            self.cli.msg("✅ Successfully installed all known databases.")  # type: ignore
+            self.cli.msg("✅ Successfully installed all known databases.")
         else:
-            self.cli.msg(f"✅ Successfully installed '{args.database}'.")  # type: ignore
+            self.cli.msg(f"✅ Successfully installed '{args.database}'.")
 
 
 class Update(Command):
@@ -159,7 +157,7 @@ class Update(Command):
 
     def setup_arguments(self) -> None:
         r"""Configures argument parser options for the `update` subcommand."""
-        opts = self.parser.add_argument_group("📥 Inputs")  # type: ignore
+        opts = self.parser.add_argument_group("📥 Inputs")
         opts.add_argument(
             "database",
             nargs="?",
@@ -177,19 +175,19 @@ class Update(Command):
             [`DatabaseManager.update`][kaptive.db.manager.DatabaseManager.update]
         """
         if args.database == "all":
-            self.cli.msg("🔄 Checking all installed databases for updates concurrently...")  # type: ignore
+            self.cli.msg("🔄 Checking all installed databases for updates concurrently...")
         else:
-            self.cli.msg(f"🔄 Checking '{args.database}' for updates...")  # type: ignore
+            self.cli.msg(f"🔄 Checking '{args.database}' for updates...")
 
         from kaptive.db import DatabaseManager
 
         updated = False
         for db in DatabaseManager.update(args.database):
-            self.cli.msg(f"✅ Updated {db.metadata.name} to version {db.metadata.version}")  # type: ignore
+            self.cli.msg(f"✅ Updated {db.metadata.name} to version {db.metadata.version}")
             updated = True
 
         if not updated:
-            self.cli.msg("🎉 All databases are already up to date.")  # type: ignore
+            self.cli.msg("🎉 All databases are already up to date.")
 
 
 class Reset(Command):
@@ -207,11 +205,11 @@ class Reset(Command):
         See Also:
             [`DatabaseManager.reset`][kaptive.db.manager.DatabaseManager.reset]
         """
-        self.cli.msg("🧹 Uninstalling all local databases...")  # type: ignore
+        self.cli.msg("🧹 Uninstalling all local databases...")
         from kaptive.db import DatabaseManager
 
         DatabaseManager.reset()
-        self.cli.msg("✅ All local databases have been uninstalled and reset.")  # type: ignore
+        self.cli.msg("✅ All local databases have been uninstalled and reset.")
 
 
 class Add(Command):
@@ -223,10 +221,10 @@ class Add(Command):
 
     def setup_arguments(self) -> None:
         r"""Configures argument parser options for the `add` subcommand."""
-        opts = self.parser.add_argument_group("📥 Inputs")  # type: ignore
+        opts = self.parser.add_argument_group("📥 Inputs")
         opts.add_argument("database", help="Name for the new database")
 
-        opts = self.parser.add_argument_group(Colors.wrap("🌐 GitHub Details", Colors.BOLD))  # type: ignore
+        opts = self.parser.add_argument_group("🌐 GitHub Details")
         opts.add_argument("owner", help="GitHub repository owner")
         opts.add_argument("repo_name", help="GitHub repository name")
         opts.add_argument(
@@ -249,11 +247,11 @@ class Add(Command):
         """
         from kaptive.db import DatabaseManager
 
-        self.cli.msg(f"⤵️ Adding {args.database} from {args.owner}/{args.repo_name}/{args.branch}")  # type: ignore
+        self.cli.msg(f"⤵️ Adding {args.database} from {args.owner}/{args.repo_name}/{args.branch}")
         if db := DatabaseManager.add(args.owner, args.repo_name, args.database, args.branch):
-            self.cli.msg(f"✅ Added {db.metadata.name} v{db.metadata.version} successfully!")  # type: ignore
+            self.cli.msg(f"✅ Added {db.metadata.name} v{db.metadata.version} successfully!")
         else:
-            self.cli.msg("❌ Failed to add database! Is it already installed?")  # type: ignore
+            self.cli.msg("❌ Failed to add database! Is it already installed?")
 
 
 class Metadata(Command):
@@ -270,7 +268,7 @@ class Metadata(Command):
 
     def setup_arguments(self) -> None:
         r"""Configures argument parser options for the `metadata` subcommand."""
-        opts = self.parser.add_argument_group("📥 Inputs")  # type: ignore
+        opts = self.parser.add_argument_group("📥 Inputs")
         opts.add_argument("database", help="Database path or keyword (see: `kaptive db list`)")
 
     def __call__(self, args: argparse.Namespace) -> None:
@@ -349,70 +347,52 @@ class Extract(Command):
         return parser
 
 
-class Loci(Command):
+class _ExtractSeqsCommand(Command):
+    r"""Shared FASTA extraction base class for `kaptive db extract` subcommands."""
+
+    seq_attr: ClassVar[str] = ""
+    seq_label: ClassVar[str] = ""
+    plural_label: ClassVar[str] = ""
+
+    def __call__(self, args: argparse.Namespace) -> None:
+        r"""Extracts FASTA sequences from `args.database` to `args.out`.
+
+        Args:
+            args (argparse.Namespace): Parsed CLI arguments containing `database`, `out`,
+                and `use_indices`.
+
+        See Also:
+            [`Database.load`][kaptive.db.core.Database.load]
+        """
+        self.cli.msg(f"💽 Loading database {args.database}...")
+        from kaptive.db import DatabaseManager
+
+        db = DatabaseManager.get(args.database)
+        out_handle = self.cli.open_file(args.out, "wb")
+        self.cli.msg(f"📤 Extracting {self.plural_label}...")
+        out_handle.write(getattr(db, self.seq_attr).to_fasta(args.use_indices))
+        self.cli.msg(f"✅ Written {self.seq_label} sequences to {args.out}.")
+
+
+class Loci(_ExtractSeqsCommand):
     r"""🧬 Extract locus nucleotide sequences in FASTA format."""
 
-    def __call__(self, args: argparse.Namespace) -> None:
-        r"""Extracts locus FASTA sequences to specified output file or stdout.
-
-        Args:
-            args (argparse.Namespace): Parsed CLI arguments containing `database`, `out`,
-                and `use_indices`.
-
-        See Also:
-            [`Database.load`][kaptive.db.core.Database.load]
-        """
-        self.cli.msg(f"💽 Loading database {args.database}...")  # type: ignore
-        from kaptive.db import DatabaseManager
-
-        db = DatabaseManager.get(args.database)
-        out_handle = self.cli.open_file(args.out, "wb")  # type: ignore
-        self.cli.msg("📤 Extracting loci...")  # type: ignore
-        out_handle.write(db.loci.to_fasta(args.use_indices))
-        self.cli.msg(f"✅ Written locus sequences to {args.out}.")  # type: ignore
+    seq_attr: ClassVar[str] = "loci"
+    seq_label: ClassVar[str] = "locus"
+    plural_label: ClassVar[str] = "loci"
 
 
-class Genes(Command):
+class Genes(_ExtractSeqsCommand):
     r"""🧩 Extract gene coding sequences in FASTA format."""
 
-    def __call__(self, args: argparse.Namespace) -> None:
-        r"""Extracts gene nucleotide FASTA sequences to output stream.
-
-        Args:
-            args (argparse.Namespace): Parsed CLI arguments containing `database`, `out`,
-                and `use_indices`.
-
-        See Also:
-            [`Database.load`][kaptive.db.core.Database.load]
-        """
-        self.cli.msg(f"💽 Loading database {args.database}...")  # type: ignore
-        from kaptive.db import DatabaseManager
-
-        db = DatabaseManager.get(args.database)
-        out_handle = self.cli.open_file(args.out, "wb")  # type: ignore
-        self.cli.msg("📤 Extracting genes...")  # type: ignore
-        out_handle.write(db.genes.to_fasta(args.use_indices))
-        self.cli.msg(f"✅ Written gene sequences to {args.out}.")  # type: ignore
+    seq_attr: ClassVar[str] = "genes"
+    seq_label: ClassVar[str] = "gene"
+    plural_label: ClassVar[str] = "genes"
 
 
-class Proteins(Command):
+class Proteins(_ExtractSeqsCommand):
     r"""🧶 Extract translated protein sequences in FASTA format."""
 
-    def __call__(self, args: argparse.Namespace) -> None:
-        r"""Extracts translated protein FASTA sequences to output stream.
-
-        Args:
-            args (argparse.Namespace): Parsed CLI arguments containing `database`, `out`,
-                and `use_indices`.
-
-        See Also:
-            [`Database.load`][kaptive.db.core.Database.load]
-        """
-        self.cli.msg(f"💽 Loading database {args.database}...")  # type: ignore
-        from kaptive.db import DatabaseManager
-
-        db = DatabaseManager.get(args.database)
-        out_handle = self.cli.open_file(args.out, "wb")  # type: ignore
-        self.cli.msg("📤 Extracting proteins...")  # type: ignore
-        out_handle.write(db.translations.to_fasta(args.use_indices))
-        self.cli.msg(f"✅ Written protein sequences to {args.out}.")  # type: ignore
+    seq_attr: ClassVar[str] = "translations"
+    seq_label: ClassVar[str] = "protein"
+    plural_label: ClassVar[str] = "proteins"

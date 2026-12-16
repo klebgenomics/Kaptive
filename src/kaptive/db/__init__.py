@@ -22,10 +22,11 @@ and serotype phenotype definitions.
 
 from .core import Database
 from .manager import DatabaseManager
-from .models import DatabaseError, DatabaseMetadata, Phenotype, Phenotypes
+from .models import DatabaseError, DatabaseMetadata, Phenotype, Phenotypes, StaleDatabaseError
 
 __all__ = [
     "DatabaseError",
+    "StaleDatabaseError",
     "DatabaseMetadata",
     "Phenotype",
     "Phenotypes",

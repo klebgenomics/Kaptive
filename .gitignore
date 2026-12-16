@@ -51,6 +51,8 @@ coverage.xml
 *.py.cover
 .hypothesis/
 .pytest_cache/
+.testmondata
+.testmondata-*
 cover/
 
 # Translations
@@ -210,8 +212,8 @@ __marimo__/
 
 # Custom
 .agents/
-scratch/
 docs/javascripts/deepl-api-config.js
-docs/kaptive_web/
-scripts/train_ml_model.py
-.karva_cache/
+
+ab_check/
+kp_check/
+ko_check/

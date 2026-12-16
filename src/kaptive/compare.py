@@ -14,12 +14,12 @@ Classes:
 
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Self
+from typing import TYPE_CHECKING, Self
 
 import numpy as np
 import numpy.typing as npt
 
-from kaptive.core.collections import BatchedContainer
+from kaptive.core.collections import BatchedContainer, BatchIndex, freeze_bytes_array, offsets_from_lengths
 from kaptive.core.interval import Intervals
 from kaptive.core.kmers import RandstrobeIndex
 from kaptive.core.pairwise import PairwiseAligner, PairwiseAlignments
@@ -31,7 +31,7 @@ if TYPE_CHECKING:
 
 # Classes --------------------------------------------------------------------------------------------------------------
 @dataclass(slots=True, frozen=True)
-class LocusComparisonEdges(BatchedContainer[Any, "LocusComparisonEdges"]):
+class LocusComparisonEdges(BatchedContainer):
     r"""A high-performance SoA container for forward cross-locus protein alignments.
 
     Stores index pointers and alignment statistics for protein-level pairwise hits
@@ -71,7 +71,7 @@ class LocusComparisonEdges(BatchedContainer[Any, "LocusComparisonEdges"]):
         """
         return len(self.query_locus_indices)
 
-    def __getitem__(self, item: int | slice | npt.NDArray[Any] | list[int]) -> "Any | LocusComparisonEdges":
+    def __getitem__(self, item: BatchIndex) -> "LocusComparisonEdges":
         r"""Slice or filter alignment edges using a slice or array mask.
 
         Args:
@@ -92,11 +92,11 @@ class LocusComparisonEdges(BatchedContainer[Any, "LocusComparisonEdges"]):
             target_indices=self.target_indices[item],
             global_query_indices=self.global_query_indices[item],
             global_target_indices=self.global_target_indices[item],
-            alignments=self.alignments[item],  # type: ignore
+            alignments=self.alignments[item],
         )
 
     @classmethod
-    def empty(cls) -> "LocusComparisonEdges":
+    def empty(cls) -> Self:
         r"""Create an empty `LocusComparisonEdges` instance.
 
         Returns:
@@ -113,7 +113,7 @@ class LocusComparisonEdges(BatchedContainer[Any, "LocusComparisonEdges"]):
         )
 
     @classmethod
-    def concat(cls, batches: Iterable[Self]) -> Self:  # type: ignore
+    def concat(cls, batches: Iterable[Self]) -> Self:
         r"""Concatenate multiple `LocusComparisonEdges` batches into a single container.
 
         Args:
@@ -122,16 +122,17 @@ class LocusComparisonEdges(BatchedContainer[Any, "LocusComparisonEdges"]):
         Returns:
             LocusComparisonEdges: Concatenated container holding all input batches.
         """
-        if not batches:
-            return cls.empty()  # type: ignore
+        batches_list = list(batches)
+        if not batches_list:
+            return cls.empty()
         return cls(
-            query_locus_indices=np.concatenate([b.query_locus_indices for b in batches]),
-            target_locus_indices=np.concatenate([b.target_locus_indices for b in batches]),
-            query_indices=np.concatenate([b.query_indices for b in batches]),
-            target_indices=np.concatenate([b.target_indices for b in batches]),
-            global_query_indices=np.concatenate([b.global_query_indices for b in batches]),
-            global_target_indices=np.concatenate([b.global_target_indices for b in batches]),
-            alignments=PairwiseAlignments.concat([b.alignments for b in batches]),
+            query_locus_indices=np.concatenate([b.query_locus_indices for b in batches_list]),
+            target_locus_indices=np.concatenate([b.target_locus_indices for b in batches_list]),
+            query_indices=np.concatenate([b.query_indices for b in batches_list]),
+            target_indices=np.concatenate([b.target_indices for b in batches_list]),
+            global_query_indices=np.concatenate([b.global_query_indices for b in batches_list]),
+            global_target_indices=np.concatenate([b.global_target_indices for b in batches_list]),
+            alignments=PairwiseAlignments.concat([b.alignments for b in batches_list]),
         )
 
 
@@ -144,11 +145,11 @@ class LocusComparisons:
 
     Attributes:
         edges (LocusComparisonEdges): Alignment edges between compared loci.
-        locus_names (tuple[str, ...]): Names of the compared loci.
+        locus_names (npt.NDArray[np.bytes_]): 1D byte string array of compared locus names.
         locus_lengths (npt.NDArray[np.int32]): Protein counts for each locus.
         locus_offsets (npt.NDArray[np.int32]): Global gene index offsets for each locus.
-        gene_names (npt.NDArray[np.object_]): Flattened array of gene identifiers.
-        gene_descriptions (npt.NDArray[np.object_]): Flattened array of gene descriptions.
+        gene_names (npt.NDArray[np.bytes_]): Flattened 1D byte string array of gene identifiers.
+        gene_descriptions (npt.NDArray[np.bytes_]): Flattened 1D byte string array of gene descriptions.
         gene_states (npt.NDArray[np.int8]): Flattened array of gene classification states.
         gene_intervals (Intervals): Pre-normalised physical gene intervals for plotting.
     """
@@ -156,17 +157,25 @@ class LocusComparisons:
     edges: LocusComparisonEdges
 
     # Metadata for the loci being compared
-    locus_names: tuple[str, ...]
+    locus_names: npt.NDArray[np.bytes_]
     locus_lengths: npt.NDArray[np.int32]
     locus_offsets: npt.NDArray[np.int32]
 
     # Global flattened arrays for all genes across all loci
-    gene_names: npt.NDArray[np.object_]
-    gene_descriptions: npt.NDArray[np.object_]
+    gene_names: npt.NDArray[np.bytes_]
+    gene_descriptions: npt.NDArray[np.bytes_]
     gene_states: npt.NDArray[np.int8]
 
     # The physical intervals of all genes, pre-normalised for plotting
     gene_intervals: Intervals
+
+    def __post_init__(self) -> None:
+        r"""Lock all metadata and index NumPy arrays to read-only."""
+        for attr in ("locus_names", "gene_names", "gene_descriptions"):
+            object.__setattr__(self, attr, freeze_bytes_array(getattr(self, attr)))
+        self.locus_lengths.flags.writeable = False
+        self.locus_offsets.flags.writeable = False
+        self.gene_states.flags.writeable = False
 
 
 @dataclass(slots=True, frozen=True)
@@ -175,51 +184,49 @@ class LocusData:
 
     Attributes:
         proteins (Sequences): Protein sequences within the locus.
-        name (str): Locus identifier or name.
+        name (bytes): Locus byte identifier or name.
         backbone (Intervals): Physical genomic coordinates of genes in the locus.
         pieces (LocusPieces | None): Segmented contig piece layout, if fragmented.
         gene_ctg_indices (npt.NDArray[np.uint32] | None): Contig assignment indices for genes.
         gene_states (npt.NDArray[np.int8] | None): Array of GeneState integer values for genes in locus.
-        gene_descriptions (npt.NDArray[np.object_] | Sequence[str] | None): Product description strings for genes.
+        gene_descriptions (npt.NDArray[np.bytes_] | Sequence[bytes | str] | None): Product description bytes for genes.
     """
 
     proteins: Sequences
-    name: str
+    name: bytes
     backbone: Intervals
     pieces: "LocusPieces | None" = None
     gene_ctg_indices: npt.NDArray[np.uint32] | None = None
     gene_states: npt.NDArray[np.int8] | None = None
-    gene_descriptions: npt.NDArray[np.object_] | Sequence[str] | None = None
+    gene_descriptions: npt.NDArray[np.bytes_] | Sequence[bytes | str] | None = None
+
+    def __post_init__(self) -> None:
+        r"""Normalize `name` to immutable `bytes`."""
+        if isinstance(self.name, str):
+            object.__setattr__(self, "name", self.name.encode("utf-8"))
+        elif not isinstance(self.name, bytes):
+            object.__setattr__(self, "name", bytes(self.name))
 
 
+@dataclass(frozen=True, slots=True, eq=False)
 class LocusComparator:
     r"""Vectorised engine for multi-locus all-vs-all forward protein comparison.
 
     Uses strobemer indexing ([`RandstrobeIndex`][kaptive.core.kmers.RandstrobeIndex]) to quickly identify
     candidate homology hits between loci, and aligns candidates using
     [`PairwiseAligner`][kaptive.core.pairwise.PairwiseAligner].
+
+    Attributes:
+        k (int): Strobemer seed length. Defaults to 10.
+        s (int): Strobemer sampling stride. Defaults to 5.
+        min_score (int): Minimum seed hit score threshold. Defaults to 1.
+        aligner (PairwiseAligner): Stateless protein pairwise aligner instance.
     """
 
-    def __init__(
-        self,
-        k: int = 10,
-        s: int = 5,
-        min_score: int = 1,
-        aligner_kwargs: dict | None = None,  # type: ignore
-    ) -> None:
-        r"""Initialise the multi-locus comparator engine.
-
-        Args:
-            k (int): Strobemer seed length. Defaults to 10.
-            s (int): Strobemer sampling stride. Defaults to 5.
-            min_score (int): Minimum seed hit score threshold. Defaults to 1.
-            aligner_kwargs (dict | None): Optional arguments passed to
-                [`PairwiseAligner`][kaptive.core.pairwise.PairwiseAligner].
-        """
-        self.k = k
-        self.s = s
-        self.min_score = min_score
-        self.aligner = PairwiseAligner(**(aligner_kwargs or {}))
+    k: int = 10
+    s: int = 5
+    min_score: int = 1
+    aligner: PairwiseAligner = PairwiseAligner()
 
     def __call__(self, inputs: Sequence[LocusData]) -> LocusComparisons:
         r"""Perform multi-locus pairwise comparisons across all input loci.
@@ -231,53 +238,47 @@ class LocusComparator:
             LocusComparisons: Complete comparison results including pairwise edges and normalized intervals.
         """
         loci = [inp.proteins for inp in inputs]
-        locus_names = [inp.name for inp in inputs]
         backbones = [inp.backbone for inp in inputs]
         locus_pieces = [inp.pieces for inp in inputs]
         gene_ctg_indices = [inp.gene_ctg_indices for inp in inputs]
 
         n_loci = len(loci)
+        locus_names_arr = (
+            np.array([inp.name for inp in inputs], dtype=np.bytes_) if n_loci > 0 else np.empty(0, dtype="S1")
+        )
+        gene_names = (
+            np.concatenate([inp.proteins.ids for inp in inputs])
+            if n_loci > 0 and any(len(inp.proteins) > 0 for inp in inputs)
+            else np.empty(0, dtype="S1")
+        )
 
-        # Build global sequences to extract metadata
-        global_seqs = Sequences.concat(loci) if n_loci > 0 else Sequences.empty()
-        gene_names = np.array(global_seqs.ids, dtype=object)
-
-        desc_list = []
-        state_list = []
+        desc_list: list[npt.NDArray[np.bytes_]] = []
+        state_list: list[npt.NDArray[np.int8]] = []
         for inp in inputs:
             n_genes = len(inp.proteins)
             if len(inp.backbone) != n_genes:
                 raise ValueError(
-                    f"Locus '{inp.name}': backbone length ({len(inp.backbone)}) does not match protein count ({n_genes})"
+                    f"Locus '{inp.name.decode('utf-8')}': backbone length ({len(inp.backbone)}) "
+                    f"does not match protein count ({n_genes})"
                 )
 
             if inp.gene_descriptions is not None:
-                raw_desc = np.asarray(inp.gene_descriptions)
-                if raw_desc.dtype.kind in ("S", "a"):
-                    decoded_desc = np.char.decode(raw_desc, "utf-8")
-                    d_arr = np.asarray(decoded_desc, dtype=object)
-                elif raw_desc.dtype == object or any(isinstance(x, (bytes, np.bytes_)) for x in raw_desc.flat):
-                    decoded_list = [
-                        x.decode("utf-8") if isinstance(x, (bytes, np.bytes_)) else str(x) if x is not None else ""
-                        for x in raw_desc.flat
-                    ]
-                    d_arr = np.asarray(decoded_list, dtype=object).reshape(raw_desc.shape)
-                else:
-                    d_arr = np.asarray(raw_desc, dtype=object)
-
+                d_arr = freeze_bytes_array(inp.gene_descriptions)
                 if len(d_arr) != n_genes:
                     raise ValueError(
-                        f"Locus '{inp.name}': gene_descriptions length ({len(d_arr)}) does not match protein count ({n_genes})"
+                        f"Locus '{inp.name.decode('utf-8')}': gene_descriptions length ({len(d_arr)}) "
+                        f"does not match protein count ({n_genes})"
                     )
                 desc_list.append(d_arr)
             else:
-                desc_list.append(np.array([""] * n_genes, dtype=object))
+                desc_list.append(np.zeros(n_genes, dtype="S1"))
 
             if inp.gene_states is not None:
                 s_arr = np.asarray(inp.gene_states, dtype=np.int8)
                 if len(s_arr) != n_genes:
                     raise ValueError(
-                        f"Locus '{inp.name}': gene_states length ({len(s_arr)}) does not match protein count ({n_genes})"
+                        f"Locus '{inp.name.decode('utf-8')}': gene_states length ({len(s_arr)}) "
+                        f"does not match protein count ({n_genes})"
                     )
                 state_list.append(s_arr)
             else:
@@ -286,59 +287,34 @@ class LocusComparator:
                 state_list.append(np.full(n_genes, GeneState.NORMAL.value, dtype=np.int8))
 
         if n_loci > 0:
-            gene_descriptions = np.concatenate(desc_list, dtype=object)
+            gene_descriptions = np.concatenate(desc_list)
             gene_states = np.concatenate(state_list, dtype=np.int8)
         else:
-            gene_descriptions = np.empty(0, dtype=object)
+            gene_descriptions = np.empty(0, dtype="S1")
             gene_states = np.empty(0, dtype=np.int8)
 
         # Normalise backbones
         norm_backbones = []
         for i, bb in enumerate(backbones):
-            if locus_pieces is not None and i < len(locus_pieces) and locus_pieces[i] is not None:
-                lp = locus_pieces[i]
-                # Determine piece indices for each gene
-                p_idx = np.zeros(len(bb), dtype=np.int32)
-                for p in range(len(lp)):  # type: ignore
-                    mask = (bb.starts >= lp.starts[p]) & (bb.ends <= lp.ends[p])  # type: ignore
-                    if gene_ctg_indices is not None and gene_ctg_indices[i] is not None:
-                        mask &= gene_ctg_indices[i] == lp.ctg_indices[p]  # type: ignore
-                    p_idx[mask] = p
-                # Assume piece_order is linear 0..N-1 as Serotyper.__call__ builds them in expected order
-                p_order = np.arange(len(lp), dtype=np.int32)  # type: ignore
-                bb_norm = bb.arrange(p_idx, p_order, lp.starts, lp.ends, lp.strands)  # type: ignore
-                norm_backbones.append(bb_norm)
+            if locus_pieces is not None and i < len(locus_pieces) and (lp := locus_pieces[i]) is not None:
+                ctg_idx = gene_ctg_indices[i] if gene_ctg_indices is not None else None
+                norm_backbones.append(lp.arrange_intervals(bb, ctg_indices=ctg_idx)[0])
+            elif len(bb) > 0:
+                norm_backbones.append(bb.shift(-int(np.min(bb.starts))))
             else:
-                if len(bb) > 0:
-                    bb_norm = bb.shift(-np.min(bb.starts))  # type: ignore
-                else:
-                    bb_norm = bb
-                norm_backbones.append(bb_norm)
+                norm_backbones.append(bb)
 
-        # Construct global intervals
-        if norm_backbones:
-            global_intervals = Intervals(
-                starts=np.concatenate([b.starts for b in norm_backbones]),
-                ends=np.concatenate([b.ends for b in norm_backbones]),
-                strands=np.concatenate([b.strands for b in norm_backbones]),
-                original_indices=np.concatenate([b.original_indices for b in norm_backbones]),
-            )
-        else:
-            global_intervals = Intervals(
-                np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int32), np.empty(0, dtype=np.int8)
-            )
+        global_intervals = Intervals.concat(norm_backbones) if norm_backbones else Intervals.empty()
 
         # We also want to track global offsets for the proteins
         locus_lengths = np.array([len(seq_locus) for seq_locus in loci], dtype=np.int32)
-        locus_offsets = np.zeros(n_loci, dtype=np.int32)
-        if n_loci > 1:
-            np.cumsum(locus_lengths[:-1], out=locus_offsets[1:])
+        locus_offsets = offsets_from_lengths(locus_lengths)
 
         if n_loci <= 1:
             edges = LocusComparisonEdges.empty()
             return LocusComparisons(
                 edges=edges,
-                locus_names=tuple(locus_names),
+                locus_names=locus_names_arr,
                 locus_lengths=locus_lengths,
                 locus_offsets=locus_offsets,
                 gene_names=gene_names,
@@ -386,7 +362,7 @@ class LocusComparator:
 
         return LocusComparisons(
             edges=edges,
-            locus_names=tuple(locus_names),
+            locus_names=locus_names_arr,
             locus_lengths=locus_lengths,
             locus_offsets=locus_offsets,
             gene_names=gene_names,

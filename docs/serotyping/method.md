@@ -8,117 +8,90 @@ categories:
   - Serotyping
 ---
 
-## :lucide-microscope: Serotyping Overview
+## :lucide-microscope: How Kaptive Finds Your Locus
 
-The [`Serotyper`](../reference/serotyping/core.html#kaptive.serotyping.core.Serotyper) executes a highly-optimized, multi-phase pipeline to analyze a
-genome assembly and produce a [SerotypingResult](../reference/serotyping/models.html#kaptive.serotyping.models.SerotypingResult). 
+When you run `kaptive type` (or call [`Serotyper`](../reference/serotyping/core.md#kaptive.serotyping.core.Serotyper) in Python), Kaptive works through four steps—faithful to **Kaptive 3.0**—to turn a genome assembly into a [`SerotypingResult`](../reference/serotyping/models.md#kaptive.serotyping.models.SerotypingResult):
 
+1. **Quick gene scan (Stage 1)**: Quickly scans all unique reference genes from the database against your assembly to see which loci share the most genes with your genome, shortlisting the top `3` candidates.
+2. **Full-length locus check (Stage 2)**: Aligns the full nucleotide sequences of those top `3` candidate loci against your assembly to pick the single **Best match locus** and locate the locus pieces on your contigs.
+3. **Detailed gene & protein check**: Aligns the relevant genes base-by-base, translates each gene into a protein sequence (stopping at the first stop codon), and checks whether each gene is intact, cut off at a contig edge, truncated, or below the identity threshold.
+4. **Phenotype & confidence call**: Applies the database's phenotype rules (checking extra genes and broken essential genes) to predict the **Best match type**, flags any **Problems**, and decides whether the call is **Typeable** or **Untypeable**.
 
-## :lucide-calculator: Locus Scoring Algorithm
+---
 
-This provides a detailed overview of the mathematical scoring algorithm that Kaptive uses to determine the best-matching locus for a given genome assembly. The algorithm is designed to be highly accurate and computationally efficient, utilizing dynamic programming alignment scores and strict completeness penalties to resolve locus identities.
+## :lucide-calculator: Locus Scoring & Reconstruction
 
-### 1. Initial Gene Mapping
+### 1. Stage 1 — Narrowing Down the Candidate Loci
 
-When Kaptive analyses a genome, it maps all genes from the reference database against the assembly using a highly optimized, minimap2-based banded dynamic programming aligner. For each alignment, Kaptive calculates two key metrics:
+Many surface antigen loci share identical copies of conserved flanking or core genes (such as *galF*, *wza*, *gnd*, or *ugd*). Rather than aligning duplicate sequences over and over, Kaptive aligns each unique gene sequence once against your assembly in a fast first pass using [`rammappy`](https://github.com/tomdstanton/rammappy).
 
-* **Alignment Score ($S_{DP}$):** The raw Smith-Waterman/Gotoh dynamic programming score with affine gap penalties, which accurately reflects the biological likelihood of the alignment.
-* **Gene Coverage ($Cov_{gene}$):** The proportion of the reference gene length that was successfully aligned.
+To score each locus in the database:
 
-$$Cov_{gene} = \frac{\text{Alignment Length}}{\text{Expected Gene Length}}$$
+1. **Ignore tiny partial matches**: Gene alignments covering less than `50%` of the reference gene length are excluded from Stage-1 scoring so small conserved motifs don't add noise.
+2. **Keep the best hit per gene**: If a reference gene matches more than one spot in the assembly, Kaptive takes its single strongest hit.
+3. **Weight by gene completeness**: For every locus, Kaptive adds up the alignment scores of its matched *expected* genes and multiplies that sum by the fraction of expected genes found:
 
-### 2. Gene Selection
+$$\text{Stage 1 score} = (\text{sum of matched expected gene scores}) \times \frac{\text{expected genes found}}{\text{expected genes in locus}}$$
 
-Since a single gene might map to multiple locations (e.g., duplicated elements or highly conserved core genes), Kaptive must determine the single "best" hit for each gene.
+Why multiply by completeness? A locus can easily rack up a high raw score from shared core genes alone, even if the variable genes in the middle of the locus are completely missing. Scaling by completeness pushes complete (or near-complete) loci to the top.
 
-1. **Coverage Filter:** Any alignment covering less than 20% of the expected gene length is immediately discarded to prune noisy, spurious hits.
-2. **Primary Hit Selection:** The remaining valid alignments for a gene are ranked by their **Alignment Score ($S_{DP}$)**, with **Gene Coverage ($Cov_{gene}$)** used as a tie-breaker. The highest-ranking alignment is selected as the primary hit.
+If no locus scores above zero, Kaptive reports no match. Otherwise, the top `3` loci (`n_best = 3`) move on to Stage 2.
 
-!!! tip
-    Relying on robust DP scoring for primary hit selection inherently prioritizes identical, full-length gene variants over distant homologs or fragments, ensuring the highest quality matches are carried forward into the locus scoring phase.
+### 2. Stage 2 — Full-Length Locus Alignment & Completeness Gate
 
-### 3. Accumulating Locus Scores
+Looking at individual genes isn't always enough to separate very closely related loci, or cases where one locus is a longer variant carrying an extra inserted gene cassette. In Stage 2, Kaptive aligns the **full-length nucleotide sequence** of each shortlisted candidate locus against the same assembly index:
 
-Once the primary hit for each gene is identified, Kaptive evaluates every possible locus in the database independently. 
+1. **Trimming repeated regions**: Overlapping full-locus alignments are trimmed (`10%` max overlap) so multi-copy sequences like insertion sequences (IS elements) aren't counted twice.
+2. **Joining pieces on the same contig**: Nearby alignments on the same contig and strand (within the length of the longest locus in the database) are merged into contiguous **locus pieces**.
+3. **Checking for expected genes**: Merged pieces are only kept if they physically overlap at least one expected gene hit from that locus.
 
-It calculates a **Core Score** ($S_{core}$) for each locus by simply summing the Gene Coverage of the primary hits for all *expected* genes belonging to that locus. (Note: genes designated as optional or "extra" in the database are excluded from this core summation).
+#### How Kaptive ranks the Stage-2 candidates
 
-$$S_{core} = \sum_{gene \in \text{expected}} Cov_{gene}$$
+For each candidate locus, Kaptive adds up the alignment scores across its retained pieces—and then applies a **75% completeness gate**:
 
-!!! note
-    In earlier versions of Kaptive, an *Inverse Document Frequency (IDF)* weighting system was used to penalize universally conserved "core" genes. The current algorithm replaces IDF weighting entirely; the combination of strict DP-based hit selection and the exponential completeness penalty (described below) naturally and robustly separates true locus matches from false positives driven by core genes.
+* **When at least one candidate is $\ge 75\%$ complete** (from Stage 1), Kaptive multiplies each candidate's full-locus alignment score by its Stage-1 gene completeness:
 
-### 4. Locus Completeness Penalty
+$$\text{Stage 2 score} = (\text{full-locus alignment score}) \times \text{Stage 1 completeness}$$
 
-A high Core Score alone is not enough to declare a match. A locus might accumulate a high score if a genome happens to contain highly-conserved core genes elsewhere in the assembly, but is missing the rare, specific genes that uniquely define that locus.
+* **When every candidate is $< 75\%$ complete** (for example, a heavily fragmented or partially deleted locus), Kaptive compares the raw full-locus alignment scores directly without multiplying by completeness.
 
-To strongly penalize loci with missing genes, Kaptive calculates a **Completeness** factor ($C$). Crucially, this completeness is evaluated strictly within the **reconstructed locus boundaries**—an expected gene is only counted as "found" if it physically overlaps the assembled locus region.
+!!! tip "Why gate completeness weighting at 75%?"
+    * **Above 75% completeness**, weighting prevents a "super-locus" false positive. For example, if your genome carries a complete `21`-gene locus (`21/21`) and the database also contains a closely related `23`-gene locus that shares those `21` genes plus two extra genes (`21/23`), minor sequence variation could otherwise let the `23`-gene locus edge ahead in raw alignment score even though two of its genes are missing.
+    * **Below 75% completeness**, only a few conserved genes may remain in the assembly. A shorter reference locus naturally gets a higher *fraction* of genes found (e.g. `4/10` beats `4/20`) without actually being a better match. Using the raw alignment score below `75%` stops short loci from winning by accident.
 
-$$C = \frac{\text{Count}_{found\_inside}}{\text{Count}_{expected}}$$
+The highest-scoring candidate becomes your **Best match locus**, and its contig intervals (ordered from start to end of the reference locus) form the initial [`LocusPieces`](../reference/serotyping/models.md#kaptive.serotyping.models.LocusPieces).
 
-### 5. Final Total Score and Selection
+### 3. Refining Gene Hits, Piece Boundaries & Coverage
 
-The final score used to rank and select the best locus is the product of the Core Score and the Completeness factor **cubed**.
+Once the winning locus is chosen, Kaptive runs full base-by-base alignment on the winning locus's expected genes, any matched extra genes, and any non-overlapping genes from other loci:
 
-$$\text{Score}_{total} = S_{core} \times C^3$$
+* **Preserving natural operon overlaps**: Duplicate hits of the *same* expected gene are trimmed at `10%` overlap, while distinct expected genes of the winning locus are allowed to overlap by up to `50%`—preserving the small coding overlaps commonly seen between neighbouring genes in polysaccharide operons. Extra and other-locus genes use a strict `10%` cutoff so they don't crowd out expected genes.
+* **Expanding piece boundaries**: If an in-locus gene hit extends slightly past the edge of a locus piece, Kaptive expands that piece outward so the full gene sits inside the locus coordinates.
+* **Locus coverage & identity**: Overall `Coverage` is the total aligned base pairs of expected genes inside the locus divided by the total expected-gene base pairs in the reference locus (capped at `100%`). Measuring coverage across expected genes rather than the raw contig span means an IS element inserted inside your locus won't distort coverage (instead, it shows up in `Length discrepancy`, e.g. `1200 bp`). Overall `Identity` is the mean amino acid identity across expected genes found inside the locus.
 
-!!! tip
-    By multiplying the Core Score by $C^3$, Kaptive applies an **exponential penalty** to loci missing expected genes. For example, a locus that is only 50% complete will have its score scaled down by a factor of 0.125 ($0.5^3$). This ensures that complete or near-complete loci will consistently out-score fragmented false positives.
+---
 
-#### Summary of Selection
+## :lucide-flask-conical: Phenotype & Confidence Evaluation
 
-After calculating $\text{Score}_{total}$ for every possible locus in the database, Kaptive ranks them in descending order. The locus with the highest $\text{Score}_{total}$ is chosen as the **Best match locus**. Following this algorithmic selection, a secondary "Phenotype Evaluation" phase may be triggered (e.g., checking specific alleles or gene states) to refine the final serotype prediction.
+### 1. Checking the Health of Each Gene
 
-## :lucide-flask-conical: Phenotype Evaluation Logic
+Kaptive extracts each retained gene hit from your assembly, translates it into a protein sequence **stopping at the first stop codon** (so downstream frameshifts don't muddy the alignment), and aligns that protein against the reference translation. Each hit is assigned a [`GeneState`](../reference/serotyping/models.md#kaptive.serotyping.models.GeneState):
 
-While predicting the "best match locus" is heavily reliant on quantitative metrics (Core Score and Completeness), the final biological prediction of what the genome actually *does* or *looks like* requires qualitative logic. We refer to this as the **Phenotype Evaluation Phase**.
+* **Normal**: The translated protein covers at least `95%` of the reference protein length and meets the database's minimum amino acid identity threshold (`id_threshold`).
+* **Partial (`,partial`)**: The alignment runs off the edge of an assembly contig (within `--partial-edge-tolerance`, `5 bp` by default). Because we can't tell whether the rest of the gene on another contig is intact, Kaptive gives it the benefit of the doubt and does **not** mark it as truncated.
+* **Truncated (`,truncated` / `!`)**: The gene isn't cut off at a contig edge, yet its translated protein stops short of `95%` of the reference protein length—pointing to a premature stop codon, frameshift, or internal deletion. *(Unexpected genes from other loci found outside the locus region are never flagged as truncated, and outside-locus hits below `id_threshold` are dropped as background noise.)*
+* **Below identity threshold (`,below_id_threshold` / `*`)**: Any gene hit whose amino acid identity falls below the database's `id_threshold` is tagged with `,below_id_threshold` in the TSV detail columns (alongside `,partial` or `,truncated` if applicable). Full-length expected genes inside the locus that fall below `id_threshold` set the `*` problem flag and mark the call `Untypeable` (unless `--below-threshold` is used).
 
-In bacterial serotyping, two genomes may share the exact same underlying locus backbone (e.g., KL1), but specific mutations, gene disruptions, or mobile genetic element insertions can alter the final expressed serotype or phenotype (e.g., adding an acetyl group, or turning off capsule production entirely).
+### 2. Predicting the Phenotype (`[phenotype_logic]`)
 
-Kaptive uses a highly-optimized Boolean rule engine to apply these nuanced biological rules.
+Every locus starts with a default phenotype from the database—for example `KL1` $\rightarrow$ `K1`, or `unknown (KL125)` when no experimental serotype has been defined for that locus yet.
 
-### 1. Determining Gene States
-Before any phenotype rules can be evaluated, Kaptive must assess the "health" of every gene found in the locus. 
+Databases can also define rules in their `.toml` metadata file (see [Curation](../db/curation.md#phenotype-logic)) that modify the predicted phenotype when specific gene patterns are seen in the assembly:
 
-Each gene is translated into its corresponding amino acid sequence (truncating at the first stop codon to prevent downstream frameshifts from skewing the identity score) and aligned to the database reference. Based on this alignment and coverage, it is assigned a **Gene State**:
+1. **Extra genes (`extra_genes`)**: Additional genes (often located outside the locus) that alter the surface antigen. An extra-gene rule matches when **all** of its listed genes are present and **not truncated** (intact or contig-edge partial).
+2. **Broken locus genes (`inactive_genes`)**: Essential genes in the winning locus whose disruption knocks out or changes polysaccharide production (for instance, a truncated *wcaJ* or *wzy* resulting in a `Capsule null` phenotype). An inactive-gene rule triggers **strictly when an expected gene is observed to be `Truncated`**—never simply because a gene is missing (`-`) in a fragmented assembly or falls below the identity threshold (`*`).
 
-* **NORMAL**: The gene is fully intact and its sequence identity exceeds the database's minimum identity threshold.
-* **PARTIAL**: The gene was cut off by the edge of a fragmented assembly contig. Because we cannot know if the missing portion is intact, we assume it is functional for the sake of caution.
-* **TRUNCATED**: The gene's translated protein sequence covers less than 90% of the expected reference protein length, indicating a premature stop codon, frameshift, or massive internal deletion.
-* **NOVEL**: The gene is fully present, but its sequence identity falls below the database threshold, suggesting it may be a novel variant with potentially different function. Spurious homologous genes found *outside* the locus boundaries that fall below this identity threshold are completely ignored.
+Triggered rules update the phenotype in two ways:
 
-### 2. Defining "Active" Gene Clusters
-In Kaptive's logic, a gene cluster (a group of homologous genes) is considered **Active** in the genome only if a corresponding gene is found in a `NORMAL` or `PARTIAL` state.
-
-$$\text{Active}(g) = \begin{cases} \text{True} & \text{if state}(g) \in \{\text{NORMAL}, \text{PARTIAL}\} \\ \text{False} & \text{if state}(g) \in \{\text{TRUNCATED}, \text{NOVEL}, \text{MISSING}\} \end{cases}$$
-
-### 3. The Boolean Rule Engine
-Phenotype rules are defined in the database. Each rule contains three critical conditions that must be met simultaneously for the rule to trigger.
-
-1. **Locus Match**: The rule must be explicitly valid for the currently predicted Best Match Locus.
-2. **Presence Conditions**: A specific set of gene clusters must be *Active*.
-3. **Absence Conditions**: A specific set of gene clusters must be *Inactive* (missing, broken, or novel).
-
-Mathematically, a rule is valid if and only if:
-
-$$\text{Valid}(R) = (\text{Locus} \in R_{loci}) \wedge \left( \forall g \in R_{required}, \text{Active}(g) \right) \wedge \left( \forall g \in R_{absent}, \neg\text{Active}(g) \right)$$
-
-*By using highly-optimized bitwise operations on boolean masks, Kaptive evaluates these rules across thousands of genomes almost instantaneously.*
-
-### 4. Applying the Rules
-Every locus has a default "Base Phenotype" (for example, the locus `KL104` might have a default phenotype of `K104`). 
-
-When one or more phenotype rules evaluate to True, they modify the Base Phenotype in two distinct ways depending on the type of the rule:
-
-#### A. Replacement Rules
-Replacement rules indicate a fundamental shift in the serotype. If a replacement rule is triggered, the Base Phenotype is completely overwritten by the new phenotype string.
-* *Example:* If the genome is `KL30`, but a critical *wzy* gene is mutated/inactive, a rule might completely replace the phenotype with `Untypeable` or `K30-mutant`.
-* *Conflict Resolution:* If multiple replacement rules trigger simultaneously, the rule with the highest predefined **Priority** wins.
-
-#### B. Suffix Rules
-Suffix rules indicate an additive change or a minor modification. They are appended to the end of the Base Phenotype.
-* *Example:* If a mobile element inserts an extra acetyltransferase gene, a suffix rule might append `+Ac` to the phenotype, resulting in `K104+Ac`.
-* *Conflict Resolution:* If multiple suffix rules trigger, they are all appended to the phenotype string in descending order of their **Priority**.
-
-#### Final Output
-Once all valid replacements and suffixes are processed, the final string is returned as the predicted **Phenotype** of the genome assembly.
+* **Replacement rules** overwrite the default locus phenotype completely. If more than one replacement rule matches at the same time, the rule with the highest `priority` wins; if priorities are tied, the more specific rule requiring **more `extra_genes`** wins.
+* **Suffix rules (`as_suffix = true`)** append extra labels onto the resolved phenotype in descending `priority` order.

@@ -43,11 +43,8 @@ Kaptive databases are curated in Genbank format consisting of **unique** loci
 each with a single record with the following requirements:
 
 - The `source` feature must contain a `note` qualifier which begins with
-  a label such as `K locus:`. Whatever follows is used as the locus name
-  reported in the Kaptive output. The label is automatically determined,
-  and any consistent label ending in a colon will work. However, the
-  user can specify exactly which label to use with `--locus_label`, if
-  desired.
+  a label such as `K locus:` or `locus:`. Whatever follows is used as the locus name
+  reported in the Kaptive output.
 - The `source` feature may optionally contain a `note` qualifier which
   begins with a label such as `K type:` that specifies the
   phenotype (e.g. serotype or defined polysaccharide structure name) associated with the locus (if known). In cases where only
@@ -90,7 +87,6 @@ with a `.toml` extension in place of the `.gbk` extension.
     taxon = 3390273
     antigen = "Capsular polysaccharide"
     pathway = "Wzx/Wzy-dependent"
-    prefix = "K"
     version = "3.2.1"
     id_threshold = 82.5
     doi = ["10.1099/mgen.0.000102", "10.1099/mgen.0.000800"]
@@ -158,6 +154,16 @@ For these reasons, it also made sense to define the phenotype logic here too!
     ```
 
     Here, the first line states that if *gmlA*, *gmlB* and *gmlC* are present in a genome carrying any of the OL2α.1, OL2α.2 or OL2α.3 loci, the phenotype will be predicted as 'O2β'. All genes must be present and detected without truncations in order for this phenotype to apply. If only a subset of genes are detected and/or if one or more of the genes includes a nonsense or frameshift mutation, the phenotype will be reported as the default type specified in the `O type:` label in the O locus `source` qualifier (in this case it would be O2α). 
+
+??? example "Example Phenotype Suffix Logic (`as_suffix`)"
+
+    ```toml
+    [phenotype_logic]
+    "_modA" = { loci = ["KL*"], extra_genes = ["modA"], priority = 60, as_suffix = true }
+    "_modB" = { loci = ["KL1"], extra_genes = ["modB"], priority = 40, as_suffix = true }
+    ```
+
+    Setting `as_suffix = true` appends the rule identifier to the base (or highest-priority replacement) phenotype instead of replacing it. When multiple suffix rules match simultaneously, they are concatenated in descending `priority` order (default `50`), e.g. `K1_modA_modB`.
 
 !!! tip
     We developed an [app](https://kaptive-database-validator.streamlit.app/) to help you validate your database GenBank file, generate the metadata TOML and create phenotype logic.
@@ -250,9 +256,9 @@ Setting up your database is easy, just:
     If you make a broad change that affects multiple databases (for example, fixing a shared logic rule across both Klebsiella_pneumoniae_K and Klebsiella_pneumoniae_O), simply commit them together:
 
     ```bash
-    git add *.logic
-    git commit -m "fix: standardize capsule null logic across all databases"
-    git push origin main**
+    git add *.toml
+    git commit -m "patch: standardize capsule null logic across all databases"
+    git push origin main
     ```
 
     The workflow will detect every database that was modified, bump their `.toml` versions independently, and generate a separate release tag for each one.
@@ -264,3 +270,68 @@ Setting up your database is easy, just:
        (e.g., `Database_Name.toml` pairs with `Database_Name.gbk`).
      - Pull before you work. Because the GitHub Action makes automated commits to update the TOML files, always
        run `git pull` before starting new work to ensure your local branch has the latest version strings.
+
+## :lucide-flask-conical: Automated Testing & LOLO Cross-Validation
+
+Kaptive automatically validates every supported database without requiring curators to write Python test code.
+
+### :lucide-table: Curated Genome Regression Table (`tests/test.tsv`)
+
+Curators can supply a tab-separated `tests/test.tsv` (or root `test.tsv`) in their database repository using the **exact 22-column TSV output emitted by `kaptive type`** ([`KaptiveRow`][kaptive.serotyping.io.KaptiveRow]), plus an optional trailing `Notes` column (and optional `sha256` column). Every biological and identifying column (`Database name`, `Assembly`, and all 18 serotyping call and gene-detail columns from `Best match locus` through `Extra genes, details`) is compared directly so any subtle change in locus calls, phenotype rules, truncations, coverages, or outside hits is immediately flagged.
+
+!!! note
+    Name the file `tests/test.tsv` (singular `test.tsv`, not `tests.tsv`). `Kaptive version` and `Database version` can be left untouched—both columns are retained for provenance and ignored automatically during test comparison so software or database SemVer bumps never break tests.
+
+??? example "Option 1: Creating `tests/test.tsv` from an Existing Kaptive TSV"
+
+    Because `tests/test.tsv` uses Kaptive's native TSV schema without renaming any headers, you can build it directly from any existing `kaptive_results.tsv`:
+
+    1. **Filter to sentinel rows:** Open your Kaptive `.tsv` in Excel, Google Sheets, R, or the terminal and keep the header row plus the sentinel assemblies you want to lock in:
+
+        ```bash
+        mkdir -p tests
+        awk -F'\t' 'NR==1 || $4 ~ /^(GCA_003130915\.1|NK_H14_057)$/' kaptive_results.tsv > tests/test.tsv
+        ```
+
+    2. **(Optional) Add a `Notes` column:** Append a 23rd tab-separated column named `Notes` on the right to record why each row is included (e.g. `KL22 atr12 truncation -> K37`), then export/save as tab-separated `.tsv`.
+
+??? example "Option 2: Generating `tests/test.tsv` Directly with `kaptive type`"
+
+    Point `kaptive type` directly at your local `.gbk` file (or installed database keyword) and test assemblies:
+
+    ```bash
+    mkdir -p tests
+    kaptive type kpsc_k tests/genomes/*.fna.gz -o tests/test.tsv # (1)!
+    kaptive type kpsc_o tests/genomes/*.fna.gz | tail -n +2 >> tests/test.tsv # (2)!
+    ```
+
+    1. Generate `tests/test.tsv` (including the 22-column header) for a single database, or pass a local GenBank path such as `Database_Name.gbk` while curating.
+    2. For multi-database repositories, pipe additional `kaptive type` runs through `tail -n +2` to append rows without repeating the header line.
+
+#### How Kaptive Resolves Test Assemblies (`Assembly` Column, Col 4)
+
+Each row's `Assembly` value (column 4) must match one of two sources:
+
+- **Public GenBank / RefSeq accessions (recommended — zero FASTAs in Git):** Set `Assembly` to the bare versioned accession (`GCA_...` or `GCF_...`, e.g. `GCA_003130915.1`). If you ran `kaptive type` on an NCBI download named `GCA_003130915.1_ASM313091v1_genomic.fna.gz`, either rename the input file to `GCA_003130915.1.fna.gz` beforehand or trim `_ASM313091v1_genomic` from the `Assembly` column so CI can fetch and cache `{accession}.fna.gz` automatically from the NCBI Datasets v2 API.
+- **Repository FASTAs (custom or unpublished assemblies):** Commit `gzip -9` compressed assemblies at `tests/genomes/<Assembly>.fna.gz` (e.g. `tests/genomes/NK_H14_057.fna.gz` for `Assembly = NK_H14_057`). Kaptive resolves `<Assembly>.fna.gz` (as well as `.fasta.gz`, `.fa.gz`, plain FASTA, `.bz2`, and `.xz`) automatically under `tests/genomes/` or `tests/`.
+
+#### Validating & Committing `tests/test.tsv`
+
+- **Commit without bumping database versions:** Prefix test-only commits with `test:` (e.g. `git commit -m "test: add Stage-3 curated test.tsv"`). Pushing or opening a Pull Request runs the validation job in `database_cicd.yml` without triggering an automated `.toml` SemVer bump.
+- **Local pre-push check (optional):** Validate local `.gbk`/`.toml` edits and `tests/test.tsv` from a local Kaptive checkout:
+
+    ```bash
+    pytest tests --integration --db-repo /path/to/your-db-repo
+    ```
+
+### :lucide-shield-check: Leave-One-Locus-Out (LOLO) Sister Sub-Loci (`[lolo_allowlist]`)
+
+During automated validation, Kaptive runs single-pass **Leave-One-Locus-Out (LOLO)** cross-validation on each reference locus: first verifying that the unmasked database calls the locus itself at `100%` completeness (`typeable = True`, with zero `-`, `?`, or `*` structural problems; `+` intergenic hits are permitted), and then masking that locus out of the alignment table. Two loci are flagged as overlapping (emitting a curation warning by default, or failing when `--strict-lolo` is passed) if holding one out yields a `typeable = True` call on another locus at `100%` completeness with **all expected inside genes at or above `id_threshold`**—catching both allelic duplicates and truncation-variant (`!`) locus pairs that should instead be modeled via `[phenotype_logic]` `inactive_genes`.
+
+If your database intentionally contains allelic sister sub-loci whose genes all exceed `id_threshold` with identical gene architecture (for example `OL2α.1` and `OL2α.2`), declare allowed cross-matches in your `<Database>.toml` using `fnmatch` wildcards:
+
+```toml
+[lolo_allowlist]
+"OL2α*" = ["OL2α*"]
+```
+

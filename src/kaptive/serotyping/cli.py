@@ -11,10 +11,17 @@ Classes:
     [`Convert`][kaptive.serotyping.cli.Convert]: Subcommand for converting serialized JSON-lines results.
 """
 
-import argparse
-from typing import Any
+from __future__ import annotations
 
-from kaptive.cli import Cli, Colors, Command
+import argparse
+from collections.abc import Callable
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+from kaptive.cli import Cli, Command
+
+if TYPE_CHECKING:
+    from kaptive.serotyping.models import SerotypingResult
 
 
 class ResultExporter:
@@ -26,7 +33,7 @@ class ResultExporter:
 
     Attributes:
         file_suffix (str): Default filename suffix used when writing output files (default: `'kaptive_results'`).
-        writers (list[Callable[[SerotypingResult], None]]): List of registered writer callback functions.
+        writers (list[Callable[[SerotypingResult], object]]): List of registered writer callback functions.
     """
 
     file_suffix = "kaptive_results"
@@ -49,7 +56,7 @@ class ResultExporter:
             SystemExit: If `--json` is set but `orjson` is not installed, or `--plots`
                 is set but `plotly` is not installed.
         """
-        self.writers = []
+        self.writers: list[Callable[[SerotypingResult], object]] = []
 
         if tsv_file := getattr(args, "out", getattr(args, "tsv", None)):
             from kaptive.serotyping import KaptiveRow
@@ -77,17 +84,23 @@ class ResultExporter:
 
         if loci_dir := getattr(args, "loci", None):
             self.writers.append(
-                lambda r: (loci_dir / f"{r.genome}_{self.file_suffix}.fna").write_bytes(r.locus_seqs.to_fasta())
+                lambda r: (loci_dir / f"{r.genome.decode('utf-8')}_{self.file_suffix}.fna").write_bytes(
+                    r.locus_seqs.to_fasta()
+                )
             )
 
         if genes_dir := getattr(args, "genes", None):
             self.writers.append(
-                lambda r: (genes_dir / f"{r.genome}_{self.file_suffix}.ffn").write_bytes(r.gene_seqs.to_fasta())
+                lambda r: (genes_dir / f"{r.genome.decode('utf-8')}_{self.file_suffix}.ffn").write_bytes(
+                    r.gene_seqs.to_fasta()
+                )
             )
 
         if proteins_dir := getattr(args, "proteins", None):
             self.writers.append(
-                lambda r: (proteins_dir / f"{r.genome}_{self.file_suffix}.faa").write_bytes(r.translations.to_fasta())
+                lambda r: (proteins_dir / f"{r.genome.decode('utf-8')}_{self.file_suffix}.faa").write_bytes(
+                    r.translations.to_fasta()
+                )
             )
 
         if plot_dir := getattr(args, "plots", None):
@@ -97,13 +110,13 @@ class ResultExporter:
                 cli.exit("plotly not installed. Please run: pip install kaptive[plot]")
             self.writers.append(
                 lambda r: SerotypingResultPlotter()(r).write_html(
-                    plot_dir / f"{r.genome}_{self.file_suffix}.html",
+                    plot_dir / f"{r.genome.decode('utf-8')}_{self.file_suffix}.html",
                     include_plotlyjs="cdn",
                     full_html=True,
                 )
             )
 
-    def __call__(self, result: Any) -> None:
+    def __call__(self, result: SerotypingResult) -> None:
         r"""Pass the serotyping result to all registered output writers.
 
         Args:
@@ -112,6 +125,80 @@ class ResultExporter:
         """
         for write in self.writers:
             write(result)
+
+    @staticmethod
+    def add_arguments(
+        opts: argparse._ArgumentGroup,
+        tsv_flags: tuple[str, str] = ("-o", "--out"),
+        include_json: bool = True,
+    ) -> None:
+        r"""Add standard report and FASTA file output options to `opts`."""
+        help_msg = (
+            "Write serotyping results as a TSV report to a file (default: %(default)s)"
+            if tsv_flags[0] == "-o"
+            else "Write serotyping results as a TSV report to a file (default: %(const)s)"
+        )
+        opts.add_argument(
+            tsv_flags[0],
+            tsv_flags[1],
+            metavar="FILE",
+            nargs="?" if tsv_flags[0] == "-t" else None,
+            default="stdout" if tsv_flags[0] == "-o" else None,
+            const="stdout" if tsv_flags[0] == "-t" else None,
+            help=help_msg,
+        )
+        opts.add_argument(
+            "-l",
+            "--loci",
+            metavar="DIR",
+            nargs="?",
+            const="./",
+            type=Path,
+            help="Write locus nucleotide fasta files to a directory (default: %(const)s)",
+        )
+        opts.add_argument(
+            "-g",
+            "--genes",
+            metavar="DIR",
+            nargs="?",
+            const="./",
+            type=Path,
+            help="Write gene nucleotide fasta files to a directory (default: %(const)s)",
+        )
+        opts.add_argument(
+            "-p",
+            "--proteins",
+            metavar="DIR",
+            nargs="?",
+            const="./",
+            type=Path,
+            help="Write translation amino-acid fasta files to a directory (default: %(const)s)",
+        )
+        if include_json:
+            opts.add_argument(
+                "-j",
+                "--json",
+                metavar="FILE",
+                nargs="?",
+                const="kaptive_results.jsonl",
+                help="Write serialised results to a newline-delimited JSON (default: %(const)s)",
+            )
+        opts.add_argument(
+            "--pha4ge",
+            metavar="FILE",
+            nargs="?",
+            const="kaptive_results.pha4ge",
+            type=Path,
+            help="Write PHA4GE-compliant serotyping report to a TSV file (default: %(const)s)",
+        )
+        opts.add_argument(
+            "--plots",
+            metavar="DIR",
+            nargs="?",
+            const="./",
+            type=Path,
+            help="Generate interactive locus plots to a directory (default: %(const)s)",
+        )
 
 
 # Type command ---------------------------------------------------------------------------------------------------------
@@ -128,10 +215,10 @@ class Type(Command):
         r"""Configure argument parser options for the type subcommand.
 
         Defines input database/genome arguments, output formatting flags via
-        `add_output_arguments`, confidence options,
+        [`ResultExporter.add_arguments`][kaptive.serotyping.cli.ResultExporter.add_arguments], confidence options,
         and thread count parameters.
         """
-        opts = self.parser.add_argument_group(Colors.wrap("📥 Inputs", Colors.BOLD))  # type: ignore
+        opts = self.parser.add_argument_group("📥 Inputs")
         opts.add_argument("database", help="Database path or keyword (see: `kaptive db list`)")
         opts.add_argument(
             "genomes",
@@ -139,10 +226,10 @@ class Type(Command):
             help="Genome assemblies in fasta format; can be compressed",
         )
 
-        opts = self.parser.add_argument_group(Colors.wrap("📤 Outputs", Colors.BOLD))  # type: ignore
-        self.add_output_arguments(opts, tsv_flags=("-o", "--out"), include_json=True)
+        opts = self.parser.add_argument_group("📤 Outputs")
+        ResultExporter.add_arguments(opts, tsv_flags=("-o", "--out"), include_json=True)
 
-        opts = self.parser.add_argument_group(Colors.wrap("🔬 Confidence options", Colors.BOLD))  # type: ignore
+        opts = self.parser.add_argument_group("🔬 Confidence options")
         opts.add_argument(
             "--max-other-genes",
             type=int,
@@ -163,7 +250,7 @@ class Type(Command):
             help="Typeable if any genes in locus are below threshold (default: False)",
         )
 
-        opts = self.parser.add_argument_group(Colors.wrap("🔧 Other options", Colors.BOLD))  # type: ignore
+        opts = self.parser.add_argument_group("🔧 Other options")
         opts.add_argument(
             "-t",
             "--threads",
@@ -189,12 +276,12 @@ class Type(Command):
         Args:
             args (argparse.Namespace): Parsed command-line arguments.
         """
-        self.cli.msg(f"💽 Loading database {args.database}...")  # type: ignore
+        self.cli.msg(f"💽 Loading database {args.database}...")
         from kaptive.db import DatabaseManager
         from kaptive.serotyping import Serotyper
 
         db = DatabaseManager.get(args.database)
-        exporter = ResultExporter(self.cli, args)  # type: ignore
+        exporter = ResultExporter(self.cli, args)
 
         serotyper = Serotyper(
             db=db,
@@ -202,12 +289,15 @@ class Type(Command):
             min_completeness=args.min_completeness,
             allow_below_threshold=args.below_threshold,
             partial_edge_tolerance=args.partial_edge_tolerance,
+            threads=args.threads,
         )
-        for genome in self.cli.progress(args.genomes, "💉 Serotyping genomes..."):  # type: ignore
+        for genome in self.cli.progress(args.genomes, "💉 Serotyping genomes..."):
             if result := serotyper(genome):
                 exporter(result)
+            else:
+                self.cli.msg(f"⚠️ No gene alignments sufficient for typing '{genome}'.")
 
-        self.cli.msg(f"✅ Serotyping complete. Results written to '{args.out}'.")  # type: ignore
+        self.cli.msg(f"✅ Serotyping complete. Results written to '{args.out}'.")
 
 
 # Client command -------------------------------------------------------------------------------------------------------
@@ -222,17 +312,18 @@ class Convert(Command):
         r"""Configure argument parser options for the convert subcommand.
 
         Defines the input JSON-lines source parameter and output target flags via
-        `add_output_arguments`.
+        [`ResultExporter.add_arguments`][kaptive.serotyping.cli.ResultExporter.add_arguments].
         """
-        opts = self.parser.add_argument_group(Colors.wrap("📥 Inputs", Colors.BOLD))  # type: ignore
+        opts = self.parser.add_argument_group("📥 Inputs")
         opts.add_argument(
             "jsonl",
+            nargs="?",
             default="stdin",
             help="Serialised results in JSON-lines format (default: stdin)",
         )
 
-        opts = self.parser.add_argument_group(Colors.wrap("📤 Outputs", Colors.BOLD))  # type: ignore
-        self.add_output_arguments(opts, tsv_flags=("-t", "--tsv"), include_json=False)
+        opts = self.parser.add_argument_group("📤 Outputs")
+        ResultExporter.add_arguments(opts, tsv_flags=("-t", "--tsv"), include_json=False)
 
     def __call__(self, args: argparse.Namespace) -> None:
         r"""Execute result format conversion from serialized JSON-lines input.
@@ -249,19 +340,19 @@ class Convert(Command):
         try:
             from orjson import loads
         except ImportError:
-            self.cli.exit("orjson not installed. Please run: pip install kaptive[json]")  # type: ignore
+            self.cli.exit("orjson not installed. Please run: pip install kaptive[json]")
 
         from kaptive.serotyping import SerotypingResult
 
-        exporter = ResultExporter(self.cli, args)  # type: ignore
+        exporter = ResultExporter(self.cli, args)
 
-        handle = self.cli.open_file(args.jsonl, mode="rb")  # type: ignore
-        for line in self.cli.progress(handle, "💱 Converting results..."):  # type: ignore
+        handle = self.cli.open_file(args.jsonl, mode="rb")
+        for line in self.cli.progress(handle, "💱 Converting results..."):
             line = line.strip()
             if not line:
                 continue
 
-            result = SerotypingResult.from_dict(loads(line))  # type: ignore
+            result = SerotypingResult.from_dict(loads(line))
             exporter(result)
 
-        self.cli.msg("✅ Conversion complete.")  # type: ignore
+        self.cli.msg("✅ Conversion complete.")
